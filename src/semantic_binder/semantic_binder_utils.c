@@ -1033,6 +1033,7 @@ bool bind_select(ASTNode *root, BindingContext *context, BoundProjection *out_pr
 
     // The caller must provide an empty output and a fresh context.
     if (out_projection->columns || out_projection->num_columns != 0 ||
+        out_projection->relations || out_projection->num_relations != 0 ||
         context->relations || context->num_relations != 0 ||
         context->aggregate_depth != 0) {
         printf("bind_select: Expected fresh binding state.\n");
@@ -1155,6 +1156,35 @@ bool bind_select(ASTNode *root, BindingContext *context, BoundProjection *out_pr
         }
     }
 
+    // Preserve resolved relations for query planning
+    if (!context->relations || context->num_relations == 0 ||
+        (size_t)context->num_relations > SIZE_MAX / sizeof(BoundRelation)) {
+        printf("bind_select: Invalid relation metadata.\n");
+        goto cleanup;
+    }
+
+    projection_result.relations = calloc(context->num_relations, sizeof(BoundRelation));
+
+    if (!projection_result.relations) {
+        printf("bind_select: Could not allocate bound relations.\n");
+        goto cleanup;
+    }
+
+    for (uint32_t i = 0; i < context->num_relations; i++) {
+        BindingRelation *source = &context->relations[i];
+        BoundRelation *destination = &projection_result.relations[i];
+
+        if (!source->table) {
+            printf("bind_select: Invalid registered relation.\n");
+            goto cleanup;
+        }
+
+        destination->table = source->table;
+        memcpy(destination->alias, source->alias, sizeof(destination->alias));
+    }
+
+    projection_result.num_relations = context->num_relations;
+
     // Finalize projection output
     *out_projection = projection_result;
     success = true;
@@ -1162,6 +1192,7 @@ bool bind_select(ASTNode *root, BindingContext *context, BoundProjection *out_pr
 cleanup:
     if (!success) {
         free(projection_result.columns);
+        free(projection_result.relations);
     }
 
     context->current_clause = BIND_CLAUSE_SELECT;

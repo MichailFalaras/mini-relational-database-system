@@ -172,8 +172,9 @@ void bound_projection_free(BoundProjection *projection) {
     }
 
     free(projection->columns);
-    projection->columns = NULL;
-    projection->num_columns = 0;
+    free(projection->relations);
+
+    *projection = (BoundProjection){0};
 }
 
 /* Free INSERT values metadata */

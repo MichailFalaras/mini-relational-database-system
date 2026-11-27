@@ -206,6 +206,17 @@ int test_bind_select_basic() {
     ASSERT(binder.context.relations != NULL);
     ASSERT(binder.context.relations[0].table == binder.table_ptrs[0]);
 
+    // Verify preserved relation metadata
+    ASSERT(bound_result.data.projection.num_relations == 1);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+
+    ASSERT(strcmp(bound_result.data.projection.relations[0].alias, "") == 0);
+
+    // Verify independent relation arrays
+    ASSERT((void *)bound_result.data.projection.relations != (void *)binder.context.relations);
+
     // Verify projection
     ASSERT(bound_result.data.projection.num_columns == 2);
     ASSERT(bound_result.data.projection.columns != NULL);
@@ -335,6 +346,12 @@ int test_bind_select_table_alias() {
     ASSERT(bound_result.data.projection.columns != NULL);
     ASSERT(bound_result.data.projection.columns[0].result_type.type == INTEGER);
 
+    ASSERT(bound_result.data.projection.num_relations == 1);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(strcmp(bound_result.data.projection.relations[0].alias, "e") == 0);
+
     // Verify bound column references
     SelectNode *select = &root->node_contents.select;
 
@@ -450,6 +467,12 @@ int test_bind_select_multiple_from_tables() {
     ASSERT(bound_result.data.projection.columns[0].result_type.type == INTEGER);
     ASSERT(bound_result.data.projection.columns[1].result_type.type == VARCHAR);
 
+    ASSERT(bound_result.data.projection.num_relations == 2);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(bound_result.data.projection.relations[1].table == binder.table_ptrs[1]);
+
     // Verify bound column references
     SelectNode *select = &root->node_contents.select;
 
@@ -518,6 +541,15 @@ int test_bind_select_join() {
     ASSERT(bound_result.data.projection.columns != NULL);
     ASSERT(bound_result.data.projection.columns[0].result_type.type == VARCHAR);
     ASSERT(bound_result.data.projection.columns[1].result_type.type == VARCHAR);
+
+    ASSERT(bound_result.data.projection.num_relations == 2);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(bound_result.data.projection.relations[1].table == binder.table_ptrs[1]);
+
+    ASSERT(strcmp(bound_result.data.projection.relations[0].alias, "e") == 0);
+    ASSERT(strcmp(bound_result.data.projection.relations[1].alias, "d") == 0);
 
     // Verify bound column references
     SelectNode *select = &root->node_contents.select;
@@ -1974,6 +2006,63 @@ cleanup:
     return result;
 }
 
+
+int test_bind_select_nonempty_relations_output() {
+    int result = 1;
+
+    BinderTestFixture binder = {0};
+    BoundStatement bound_result = { .type = BOUND_STATEMENT_SELECT };
+
+    TestToken tokens[] = {
+        {"SELECT", KEYWORD}, {"id", IDENTIFIER},
+        {"FROM", KEYWORD}, {"employees", IDENTIFIER},
+        {";", PUNCTUATION}
+    };
+
+    Parser *parser = NULL;
+    ASTNode *root = NULL;
+
+    init_binder_fixture(&binder);
+
+    parser = create_test_parser(tokens, ARRAY_SIZE(tokens));
+    ASSERT(parser != NULL);
+
+    root = parse(parser);
+    ASSERT(root != NULL);
+    ASSERT(root->type == AST_SELECT);
+
+    // Pre-populate the output relation metadata
+    bound_result.data.projection.relations = calloc(1, sizeof(BoundRelation));
+
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    bound_result.data.projection.relations[0].table = binder.table_ptrs[0];
+
+    bound_result.data.projection.num_relations = 1;
+
+    BoundRelation *original_relations = bound_result.data.projection.relations;
+
+    // Reject a nonempty relation output
+    ASSERT(!bind_select(root, &binder.context, &bound_result.data.projection));
+
+    // Existing output must remain unchanged
+    ASSERT(bound_result.data.projection.relations == original_relations);
+    ASSERT(bound_result.data.projection.num_relations == 1);
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+
+    // Projection columns must remain empty
+    ASSERT(bound_result.data.projection.columns == NULL);
+    ASSERT(bound_result.data.projection.num_columns == 0);
+
+    result = 0;
+
+cleanup:
+    cleanup_binder_fixture(&binder, &bound_result);
+    free_test_parser(parser, root);
+    return result;
+}
+
+
 int test_bind_select_projection_cleanup() {
     int result = 1;
 
@@ -2004,6 +2093,9 @@ int test_bind_select_projection_cleanup() {
     ASSERT(bound_result.data.projection.columns == NULL);
     ASSERT(bound_result.data.projection.num_columns == 0);
 
+    ASSERT(bound_result.data.projection.relations == NULL);
+    ASSERT(bound_result.data.projection.num_relations == 0);
+
     result = 0;
 
 cleanup:
@@ -2011,6 +2103,206 @@ cleanup:
     free_test_parser(parser, root);
     return result;
 }
+
+
+int test_bind_select_relation_independent_lifetime() {
+    int result = 1;
+
+    BinderTestFixture binder = {0};
+    BoundStatement bound_result = { .type = BOUND_STATEMENT_SELECT };
+
+    TestToken tokens[] = {
+        {"SELECT", KEYWORD}, {"e", IDENTIFIER},
+        {".", PUNCTUATION}, {"name", IDENTIFIER},
+        {"FROM", KEYWORD}, {"employees", IDENTIFIER},
+        {"AS", KEYWORD}, {"e", IDENTIFIER},
+        {";", PUNCTUATION}
+    };
+
+    Parser *parser = NULL;
+    ASTNode *root = NULL;
+
+    init_binder_fixture(&binder);
+
+    parser = create_test_parser(tokens, ARRAY_SIZE(tokens));
+    ASSERT(parser != NULL);
+
+    root = parse(parser);
+    ASSERT(root != NULL);
+    ASSERT(root->type == AST_SELECT);
+
+    // Bind SELECT query
+    ASSERT(bind_select(root, &binder.context, &bound_result.data.projection));
+
+    // Verify temporary context metadata
+    ASSERT(binder.context.num_relations == 1);
+    ASSERT(binder.context.relations != NULL);
+    ASSERT(binder.context.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(strcmp(binder.context.relations[0].alias, "e") == 0);
+
+    // Verify preserved output metadata
+    ASSERT(bound_result.data.projection.num_relations == 1);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+
+    ASSERT(strcmp(bound_result.data.projection.relations[0].alias, "e") == 0);
+
+    // Both arrays must be independently allocated
+    ASSERT((void *)bound_result.data.projection.relations != (void *)binder.context.relations);
+
+    // Free temporary binding context relations
+    free(binder.context.relations);
+    binder.context.relations = NULL;
+    binder.context.num_relations = 0;
+
+    // Bound output must remain valid
+    ASSERT(bound_result.data.projection.num_relations == 1);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+
+    ASSERT(strcmp(bound_result.data.projection.relations[0].alias, "e") == 0);
+
+    // Projection metadata must also remain valid
+    ASSERT(bound_result.data.projection.num_columns == 1);
+    ASSERT(bound_result.data.projection.columns != NULL);
+
+    ASSERT(bound_result.data.projection.columns[0].result_type.type == VARCHAR);
+
+    result = 0;
+
+cleanup:
+    cleanup_binder_fixture(&binder, &bound_result);
+    free_test_parser(parser, root);
+    return result;
+}
+
+
+int test_bind_select_self_join_relation_identity() {
+    int result = 1;
+
+    BinderTestFixture binder = {0};
+    BoundStatement bound_result = { .type = BOUND_STATEMENT_SELECT };
+
+    TestToken tokens[] = {
+        {"SELECT", KEYWORD},
+        {"e", IDENTIFIER}, {".", PUNCTUATION},
+        {"name", IDENTIFIER}, {",", PUNCTUATION},
+        {"m", IDENTIFIER}, {".", PUNCTUATION},
+        {"name", IDENTIFIER},
+        {"FROM", KEYWORD},
+        {"employees", IDENTIFIER},
+        {"AS", KEYWORD}, {"e", IDENTIFIER},
+        {"INNER", KEYWORD}, {"JOIN", KEYWORD},
+        {"employees", IDENTIFIER},
+        {"AS", KEYWORD}, {"m", IDENTIFIER},
+        {"ON", KEYWORD},
+        {"e", IDENTIFIER}, {".", PUNCTUATION},
+        {"id", IDENTIFIER}, {"=", OPERATOR},
+        {"m", IDENTIFIER}, {".", PUNCTUATION},
+        {"id", IDENTIFIER},
+
+        {";", PUNCTUATION}
+    };
+
+    Parser *parser = NULL;
+    ASTNode *root = NULL;
+
+    init_binder_fixture(&binder);
+
+    parser = create_test_parser(tokens, ARRAY_SIZE(tokens));
+    ASSERT(parser != NULL);
+
+    root = parse(parser);
+    ASSERT(root != NULL);
+    ASSERT(root->type == AST_SELECT);
+
+    // Bind SELECT query
+    ASSERT(bind_select(root, &binder.context, &bound_result.data.projection));
+
+    // Both table occurrences must be registered
+    ASSERT(binder.context.num_relations == 2);
+    ASSERT(binder.context.relations != NULL);
+
+    // Both relations reference the same underlying table
+    ASSERT(binder.context.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(binder.context.relations[1].table == binder.table_ptrs[0]);
+
+    // But have different aliases
+    ASSERT(strcmp(binder.context.relations[0].alias, "e") == 0);
+    ASSERT(strcmp(binder.context.relations[1].alias, "m") == 0);
+
+    // Verify preserved relation metadata
+    ASSERT(bound_result.data.projection.num_relations == 2);
+    ASSERT(bound_result.data.projection.relations != NULL);
+
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(bound_result.data.projection.relations[1].table == binder.table_ptrs[0]);
+
+    ASSERT(strcmp(bound_result.data.projection.relations[0].alias, "e") == 0);
+    ASSERT(strcmp(bound_result.data.projection.relations[1].alias, "m") == 0);
+
+    // Verify SELECT projection expressions
+    SelectNode *select = &root->node_contents.select;
+
+    ASSERT(select->projection != NULL);
+    ASSERT(select->projection->num_expressions == 2);
+
+    ExpressionNode *e_name = select->projection->expressions[0];
+    ExpressionNode *m_name = select->projection->expressions[1];
+
+    ASSERT(e_name != NULL);
+    ASSERT(m_name != NULL);
+
+    ASSERT(e_name->type == EXPR_COLUMN_REF);
+    ASSERT(m_name->type == EXPR_COLUMN_REF);
+
+    // Same column index, different relation indexes
+    ASSERT(e_name->expression_data.column_value.relation_index == 0);
+    ASSERT(e_name->expression_data.column_value.column_index == 1);
+
+    ASSERT(m_name->expression_data.column_value.relation_index == 1);
+    ASSERT(m_name->expression_data.column_value.column_index == 1);
+
+    // Verify JOIN condition bindings
+    ASSERT(select->num_joins == 1);
+    ASSERT(select->joins != NULL);
+    ASSERT(select->joins[0] != NULL);
+    ASSERT(select->joins[0]->on != NULL);
+
+    ExpressionNode *on_expr = select->joins[0]->on->expression;
+
+    ASSERT(on_expr != NULL);
+    ASSERT(on_expr->type == EXPR_BINARY);
+    ASSERT(on_expr->expression_data.binary_expr.op == OP_EQ);
+
+    ExpressionNode *left_expr = on_expr->expression_data.binary_expr.left_operand;
+
+    ExpressionNode *right_expr = on_expr->expression_data.binary_expr.right_operand;
+
+    ASSERT(left_expr != NULL);
+    ASSERT(right_expr != NULL);
+
+    ASSERT(left_expr->type == EXPR_COLUMN_REF);
+    ASSERT(right_expr->type == EXPR_COLUMN_REF);
+
+    // e.id
+    ASSERT(left_expr->expression_data.column_value.relation_index == 0);
+    ASSERT(left_expr->expression_data.column_value.column_index == 0);
+
+    // m.id
+    ASSERT(right_expr->expression_data.column_value.relation_index == 1);
+    ASSERT(right_expr->expression_data.column_value.column_index == 0);
+
+    result = 0;
+
+cleanup:
+    cleanup_binder_fixture(&binder, &bound_result);
+    free_test_parser(parser, root);
+    return result;
+}
+
 
 /* ---------- bind_insert unit tests ---------- */
 
@@ -4615,114 +4907,120 @@ int main(int argc, char *argv[]) {
     generate_output(result, 31, "test_bind_select_invalid_ast_structure");
     result = test_bind_select_nonempty_output();
     generate_output(result, 32, "test_bind_select_nonempty_output");
+    result = test_bind_select_nonempty_relations_output();
+    generate_output(result, 33, "test_bind_select_nonempty_relations_output");
     result = test_bind_select_projection_cleanup();
-    generate_output(result, 33, "test_bind_select_projection_cleanup");
+    generate_output(result, 34, "test_bind_select_projection_cleanup");
+    result = test_bind_select_relation_independent_lifetime();
+    generate_output(result, 35, "test_bind_select_relation_independent_lifetime");
+    result = test_bind_select_self_join_relation_identity();
+    generate_output(result, 36, "test_bind_select_self_join_relation_identity");
 
     /* ---------- bind_insert unit tests ---------- */
     result = test_bind_insert_all_columns_implicit_schema();
-    generate_output(result, 34, "test_bind_insert_all_columns_implicit_schema");
+    generate_output(result, 37, "test_bind_insert_all_columns_implicit_schema");
     result = test_bind_insert_explicit_columns_reordered();
-    generate_output(result, 35, "test_bind_insert_explicit_columns_reordered");
+    generate_output(result, 38, "test_bind_insert_explicit_columns_reordered");
     result = test_bind_insert_partial_columns();
-    generate_output(result, 36, "test_bind_insert_partial_columns");
+    generate_output(result, 39, "test_bind_insert_partial_columns");
     result = test_bind_insert_default_values();
-    generate_output(result, 37, "test_bind_insert_default_values");
+    generate_output(result, 40, "test_bind_insert_default_values");
     result = test_bind_insert_null_values();
-    generate_output(result, 38, "test_bind_insert_null_values");
+    generate_output(result, 41, "test_bind_insert_null_values");
     result = test_bind_insert_expression_assignment();
-    generate_output(result, 39, "test_bind_insert_expression_assignment");
+    generate_output(result, 42, "test_bind_insert_expression_assignment");
     
     result = test_bind_insert_not_null_violation();
-    generate_output(result, 40, "test_bind_insert_not_null_violation");
+    generate_output(result, 43, "test_bind_insert_not_null_violation");
     result = test_bind_insert_incompatible_types();
-    generate_output(result, 41, "test_bind_insert_incompatible_types");
+    generate_output(result, 44, "test_bind_insert_incompatible_types");
     result = test_bind_insert_literal_out_of_range();
-    generate_output(result, 42, "test_bind_insert_literal_out_of_range");
+    generate_output(result, 45, "test_bind_insert_literal_out_of_range");
     result = test_bind_insert_unknown_table();
-    generate_output(result, 43, "test_bind_insert_unknown_table");
+    generate_output(result, 46, "test_bind_insert_unknown_table");
     result = test_bind_insert_unknown_column();
-    generate_output(result, 44, "test_bind_insert_unknown_column");
+    generate_output(result, 47, "test_bind_insert_unknown_column");
     result = test_bind_insert_duplicate_columns();
-    generate_output(result, 45, "test_bind_insert_duplicate_columns");
+    generate_output(result, 48, "test_bind_insert_duplicate_columns");
     result = test_bind_insert_value_count_mismatch();
-    generate_output(result, 46, "test_bind_insert_value_count_mismatch");
+    generate_output(result, 49, "test_bind_insert_value_count_mismatch");
     result = test_bind_insert_invalid_arguments_and_output();
-    generate_output(result, 47, "test_bind_insert_invalid_arguments_and_output");
+    generate_output(result, 50, "test_bind_insert_invalid_arguments_and_output");
 
     /* ---------- bind_update unit tests ---------- */
     result = test_bind_update_basic_binding();
-    generate_output(result, 48, "test_bind_update_basic_binding");
+    generate_output(result, 51, "test_bind_update_basic_binding");
     result = test_bind_update_multiple_assignments();
-    generate_output(result, 49, "test_bind_update_multiple_assignments");
+    generate_output(result, 52, "test_bind_update_multiple_assignments");
     result = test_bind_update_rhs_expression();
-    generate_output(result, 50, "test_bind_update_rhs_expression");
+    generate_output(result, 53, "test_bind_update_rhs_expression");
     result = test_bind_update_where_binding();
-    generate_output(result, 51, "test_bind_update_where_binding");
+    generate_output(result, 54, "test_bind_update_where_binding");
     result = test_bind_update_qualified_destination();
-    generate_output(result, 52, "test_bind_update_qualified_destination");
+    generate_output(result, 55, "test_bind_update_qualified_destination");
     result = test_bind_update_set_where_resolution();
-    generate_output(result, 53, "test_bind_update_set_where_resolution");
+    generate_output(result, 56, "test_bind_update_set_where_resolution");
     result = test_bind_update_set_nullable_column();
-    generate_output(result, 54, "test_bind_update_set_nullable_column");
+    generate_output(result, 57, "test_bind_update_set_nullable_column");
     result = test_bind_update_mixed_null_assignments();
-    generate_output(result, 55, "test_bind_update_mixed_null_assignments");
+    generate_output(result, 58, "test_bind_update_mixed_null_assignments");
     result = test_bind_update_nonsequential_column_indexes();
-    generate_output(result, 56, "test_bind_update_nonsequential_column_indexes");
+    generate_output(result, 59, "test_bind_update_nonsequential_column_indexes");
     result = test_bind_update_numeric_arithmetic_assigned();
-    generate_output(result, 57, "test_bind_update_numeric_arithmetic_assigned");
+    generate_output(result, 60, "test_bind_update_numeric_arithmetic_assigned");
 
     
     result = test_bind_update_unknown_table();
-    generate_output(result, 58, "test_bind_update_unknown_table");
+    generate_output(result, 61, "test_bind_update_unknown_table");
     result = test_bind_update_unknown_column();
-    generate_output(result, 59, "test_bind_update_unknown_column");
+    generate_output(result, 62, "test_bind_update_unknown_column");
     result = test_bind_update_unknown_rhs_column();
-    generate_output(result, 60, "test_bind_update_unknown_rhs_column");
+    generate_output(result, 63, "test_bind_update_unknown_rhs_column");
     result = test_bind_update_duplicate_destination();
-    generate_output(result, 61, "test_bind_update_duplicate_destination");
+    generate_output(result, 64, "test_bind_update_duplicate_destination");
     result = test_bind_update_invalid_destination_qualifier();
-    generate_output(result, 62, "test_bind_update_invalid_destination_qualifier");
+    generate_output(result, 65, "test_bind_update_invalid_destination_qualifier");
     result = test_bind_update_incompatible_literal();
-    generate_output(result, 63, "test_bind_update_incompatible_literal");
+    generate_output(result, 66, "test_bind_update_incompatible_literal");
     result = test_bind_update_not_null_constraint();
-    generate_output(result, 64, "test_bind_update_not_null_constraint");
+    generate_output(result, 67, "test_bind_update_not_null_constraint");
     result = test_bind_update_primary_key_constraint();
-    generate_output(result, 65, "test_bind_update_primary_key_constraint");
+    generate_output(result, 68, "test_bind_update_primary_key_constraint");
     result = test_bind_update_invalid_aggregate_function();
-    generate_output(result, 66, "test_bind_update_invalid_aggregate_function");
+    generate_output(result, 69, "test_bind_update_invalid_aggregate_function");
     result = test_bind_update_invalid_no_boolean_where();
-    generate_output(result, 67, "test_bind_update_invalid_no_boolean_where");
+    generate_output(result, 70, "test_bind_update_invalid_no_boolean_where");
     result = test_bind_update_incompatible_column_assignment();
-    generate_output(result, 68, "test_bind_update_incompatible_column_assignment");
+    generate_output(result, 71, "test_bind_update_incompatible_column_assignment");
     result = test_bind_update_unknown_where_column();
-    generate_output(result, 69, "test_bind_update_unknown_where_column");
+    generate_output(result, 72, "test_bind_update_unknown_where_column");
     result = test_bind_update_aggregate_in_where();
-    generate_output(result, 70, "test_bind_update_aggregate_in_where");
+    generate_output(result, 73, "test_bind_update_aggregate_in_where");
     result = test_bind_update_incompatible_arithmetic_assignment();
-    generate_output(result, 71, "test_bind_update_incompatible_arithmetic_assignment");
+    generate_output(result, 74, "test_bind_update_incompatible_arithmetic_assignment");
 
     /* ---------- bind_delete unit tests ---------- */
     result = test_bind_delete_without_where();
-    generate_output(result, 72, "test_bind_delete_without_where");
+    generate_output(result, 75, "test_bind_delete_without_where");
     result = test_bind_delete_with_where();
-    generate_output(result, 73, "test_bind_delete_with_where");
+    generate_output(result, 76, "test_bind_delete_with_where");
     result = test_bind_delete_with_alias();
-    generate_output(result, 74, "test_bind_delete_with_alias");
+    generate_output(result, 77, "test_bind_delete_with_alias");
     result = test_bind_delete_complex_where();
-    generate_output(result, 75, "test_bind_delete_complex_where");
+    generate_output(result, 78, "test_bind_delete_complex_where");
 
     result = test_bind_delete_unknown_table();
-    generate_output(result, 76, "test_bind_delete_unknown_table");
+    generate_output(result, 79, "test_bind_delete_unknown_table");
     result = test_bind_delete_unknown_column();
-    generate_output(result, 77, "test_bind_delete_unknown_column");
+    generate_output(result, 80, "test_bind_delete_unknown_column");
     result = test_bind_delete_invalid_alias();
-    generate_output(result, 78, "test_bind_delete_invalid_alias");
+    generate_output(result, 81, "test_bind_delete_invalid_alias");
     result = test_bind_delete_non_boolean_where();
-    generate_output(result, 79, "test_bind_delete_non_boolean_where");
+    generate_output(result, 82, "test_bind_delete_non_boolean_where");
     result = test_bind_delete_aggregate_in_where();
-    generate_output(result, 80, "test_bind_delete_aggregate_in_where");
+    generate_output(result, 83, "test_bind_delete_aggregate_in_where");
     result = test_bind_delete_invalid_inputs();
-    generate_output(result, 81, "test_bind_delete_invalid_inputs");
+    generate_output(result, 84, "test_bind_delete_invalid_inputs");
 
     return 0;
 }
