@@ -14,20 +14,18 @@ typedef struct expression_node ExpressionNode;
 typedef struct row Row;
 typedef struct statement Statement;
 
+typedef struct ast_create_table CreateTableNode;
+typedef struct bound_projection BoundProjection;
+typedef struct bound_insert_value BoundInsertValue;
+typedef struct bound_update_value BoundUpdateValue;
+typedef struct ast_alter_table AlterTableNode;
+
 /* Operation Types. */
 typedef enum plan_node_types {
     PLAN_CREATE_TABLE,
     PLAN_DROP_TABLE,
-    PLAN_ALTER_RENAME_TABLE,
     PLAN_TRUNCATE_TABLE,
-
-    PLAN_ALTER_ADD_COLUMN,
-    PLAN_ALTER_DROP_COLUMN,
-    PLAN_ALTER_RENAME_COLUMN,
-    PLAN_ALTER_MODIFY_COLUMN,
-
-    PLAN_ALTER_ADD_CONSTRAINT,
-    PLAN_ALTER_DROP_CONSTRAINT,
+    PLAN_ALTER_TABLE,
     
     PLAN_CREATE_INDEX,
     PLAN_DROP_INDEX,
@@ -42,7 +40,7 @@ typedef enum plan_node_types {
     PLAN_UPDATE,
     PLAN_DELETE,
 
-    PLAN_GROUP_BY,
+    PLAN_AGGREGATE,
     PLAN_ORDER_BY,
     PLAN_LIMIT,
     PLAN_OFFSET
@@ -56,58 +54,28 @@ typedef struct projection_column {
 
 /* Operation-Specific Data. */
 typedef struct plan_create_table {
-    char table_name[64];
-    Schema *schema;
+    CreateTableNode *definition; // Borrowed AST node pointer
 } CreateTable;
 
 typedef struct plan_drop_table {
     Table *table;
 } DropTable;
 
-typedef struct plan_alter_rename_table {
-    // AlterActionNode containts both the old and the new name.
-    Table *table;
-    char new_table_name[64];
-} AlterRenameTable;
-
 typedef struct plan_truncate_table {
     Table *table;
 } TruncateTable;
 
-typedef struct plan_alter_add_column {
-    Table *table;
-    Column *new_column_definition;
-    Constraint **new_constraints;
-    uint32_t num_constraints;
-} AlterAddColumn;
-
-typedef struct plan_alter_drop_column {
-    ProjectionColumn column;
-} AlterDropColumn;
-
-typedef struct plan_alter_rename_column {
-    ProjectionColumn column;
-    char new_col_name[64];
-} AlterRenameColumn;
-
-typedef struct plan_alter_modify_column {
-    ProjectionColumn column;
-    Column *new_column_definition;
-} AlterModifyColumn;
-
-typedef struct plan_alter_add_constraint {
-    Table *table;
-    Constraint *constraint;
-} AlterAddConstraint;
-
-typedef struct plan_alter_drop_constraint {
-    Table *table;
-    uint32_t constraint_array_index;
-} AlterDropConstraint;
+typedef struct plan_alter_table {
+    Table *table;                 // Borrowed from database
+    AlterTableNode *definition;   // Borrowed from AST
+    const Schema *result_schema;  // Borrowed from BoundAlterTable
+} AlterTable;
 
 typedef struct plan_create_index {
-    Table *table;
-    Index *new_index;
+    Table *table;                 // Borrowed
+    char index_name[64];
+    uint32_t *column_indexes;     // Owned copy
+    uint32_t num_columns;
 } CreateIndex;
 
 typedef struct plan_drop_index {
@@ -121,27 +89,24 @@ typedef struct plan_seq_scan {
 } SeqScan;
 
 typedef struct plan_index_scan {
-    Table *table;
-    // primary or secondary again
-    Index *index;
+    Table *table;                   // Borrowed
+    Index *index;                   // Borrowed
+    ExpressionNode **key_values;    // Owned array of borrowed expressions
+    uint32_t num_key_values;
+    uint32_t relation_index;        // Relation occurrence in the query
 } IndexScan;
 
 /* WHERE Condition */
 typedef struct plan_filter {
     ExpressionNode *expression;
-    /* Direct access to columns used in expression. */
-    ProjectionColumn **columns;
+    // Direct access to columns used in expression
+    ProjectionColumn *columns;
     uint32_t amount_column;
 } Filter;
 
 /* SELECT Columns */
 typedef struct plan_project {
-    // aggregate functions, etc
-    ExpressionNode **expressions;
-    uint32_t num_expressions;
-
-    ProjectionColumn **columns;
-    uint32_t amount_columns;
+    const BoundProjection *projection; // Borrowed pointer
 } Project;
 
 typedef enum plan_join_types {
@@ -152,38 +117,32 @@ typedef enum plan_join_types {
 } PlanJoinType;
 
 typedef struct plan_join {
-    Table *left_table;
-    Table *right_table;
     PlanJoinType join_type;
-    Filter *on_node;
+    ExpressionNode *condition; // Borrowed AST expression
 } Join;
 
 typedef struct plan_insert {
-    Table *table;
-    ProjectionColumn **columns;
-    uint32_t num_columns;
-    Row **rows;
-    uint32_t num_rows;
+    Table *table;                       // Borrowed
+    const BoundInsertValue *values;     // Borrowed from binder
+    uint32_t num_values;
 } Insert;
 
 typedef struct plan_update {
-    Table *table;
-    ProjectionColumn **columns;
-    uint32_t num_columns;
-    Row **new_values;
-    uint32_t num_rows;
-    Filter *filter;
+    Table *table;                      // Borrowed
+    const BoundUpdateValue *values;    // Borrowed from binder
+    uint32_t num_values;
 } Update;
 
 typedef struct plan_delete {
-    Table *table;
-    Filter *filter;
+    Table *table; // Borrowed
 } Delete;
 
-typedef struct plan_group_by {
-    ProjectionColumn **columns;
-    uint32_t num_columns;
-} GroupBy;
+typedef struct plan_aggregate {
+    ExpressionNode **group_expressions;
+    uint32_t num_group_expressions;
+    ExpressionNode **aggregate_expressions;
+    uint32_t num_aggregate_expressions;
+} Aggregate;
 
 typedef enum plan_order_by_types {
     PLAN_ORDER_BY_ASC,
@@ -191,11 +150,9 @@ typedef enum plan_order_by_types {
 } PlanOrderByType;
 
 typedef struct plan_order_by {
-    ExpressionNode *expr;
-    ProjectionColumn **columns;
-    uint32_t num_columns;
-    PlanOrderByType *types;
-    uint32_t num_order_by_types;
+    ExpressionNode **expressions; // Owned array of borrowed pointers
+    PlanOrderByType *types;       // Owned array
+    uint32_t num_expressions;
 } OrderBy;
 
 typedef struct plan_limit {
@@ -211,21 +168,16 @@ typedef struct plan_offset {
  * estimated_cost: estimated cost of plan node's operation
  * union operation: operation specific structs holding
  * important data for each operation
- * next: pointer to next plan node in the query plan. */
+ * left, right: pointers to potentially 2 children plan nodes of the current plan node
+ *              If the node has 1 child, the left pointer will be used */
 typedef struct plan_node {
     PlanNodeType type;
     double estimated_cost;
     union {
         CreateTable plan_create_table;
         DropTable plan_drop_table;
-        AlterRenameTable plan_alter_rename_table;
         TruncateTable plan_truncate_table;
-        AlterAddColumn plan_alter_add_column;
-        AlterDropColumn plan_alter_drop_column;
-        AlterRenameColumn plan_alter_rename_column;
-        AlterModifyColumn plan_alter_modify_column;
-        AlterAddConstraint plan_alter_add_constraint;
-        AlterDropConstraint plan_alter_drop_constraint;
+        AlterTable plan_alter_table;
         CreateIndex plan_create_index;
         DropIndex plan_drop_index;
         SeqScan plan_seq_scan;
@@ -236,23 +188,25 @@ typedef struct plan_node {
         Insert plan_insert;
         Update plan_update;
         Delete plan_delete;
-        GroupBy plan_group_by;
+        Aggregate plan_aggregate;
         OrderBy plan_order_by;
         Limit plan_limit;
         Offset plan_offset;
     } operation;
-    struct plan_node *next;
+
+    struct plan_node *left;
+    struct plan_node *right;
 } PlanNode;
 
 /* Query Plan containing: 
- * head: list of Plan Nodes
+ * root: root of Plan Nodes tree structure
  * amount_plan_nodes: amount of plan nodes. */
 typedef struct query_plan {
-    PlanNode *head;
+    PlanNode *root;
     uint32_t amount_plan_nodes;
 } QueryPlan;
 
-extern QueryPlan *query_plan_create(void);
+extern QueryPlan *query_plan_init();
 
 extern void query_plan_free(QueryPlan *query_plan);
 
