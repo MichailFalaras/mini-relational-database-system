@@ -196,6 +196,7 @@ typedef struct plan_node {
 
     struct plan_node *left;
     struct plan_node *right;
+    struct plan_node *parent;
 } PlanNode;
 
 /* Query Plan containing: 
