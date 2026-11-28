@@ -30,7 +30,7 @@ bool plan_node_attach_left(QueryPlan *plan, PlanNode *parent, PlanNode *child);
 bool plan_node_attach_right(QueryPlan *plan, PlanNode *parent, PlanNode *child);
 
 // Check for cyclic paths in the plan node tree
-bool query_plan_has_cyclic_path(PlanNode *start, PlanNode *end);
+bool plan_node_is_reachable(PlanNode *start, PlanNode *end);
 
 /* Free PlanNode, its internal objects and nullify pointers. */
 void plan_node_free(PlanNode *node);

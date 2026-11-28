@@ -125,7 +125,7 @@ bool plan_node_attach_left(QueryPlan *plan, PlanNode *parent, PlanNode *child) {
     }
 
     // Detect cyclic paths between the parent and child nodes
-    if (query_plan_has_cyclic_path(child, parent)) {
+    if (plan_node_is_reachable(child, parent)) {
         printf("plan_node_attach_left: Cyclic path exists between parent and child nodes.\n");
         return false;
     }
@@ -169,7 +169,7 @@ bool plan_node_attach_right(QueryPlan *plan, PlanNode *parent, PlanNode *child) 
     }
 
     // Detect cyclic paths between the parent and child nodes
-    if (query_plan_has_cyclic_path(child, parent)) {
+    if (plan_node_is_reachable(child, parent)) {
         printf("plan_node_attach_right: Cyclic path exists between parent and child nodes.\n");
         return false;
     }
@@ -192,9 +192,9 @@ bool plan_node_attach_right(QueryPlan *plan, PlanNode *parent, PlanNode *child) 
 
 
 // Check for cyclic paths in the plan node tree
-bool query_plan_has_cyclic_path(PlanNode *start, PlanNode *end) {
+bool plan_node_is_reachable(PlanNode *start, PlanNode *end) {
     if (!start || !end) {
-        printf("query_plan_has_cyclic_path: Invalid inputs or existing connection between them.\n");
+        printf("plan_node_is_reachable: Invalid inputs or existing connection between them.\n");
         return false;
     }
 
@@ -208,11 +208,11 @@ bool query_plan_has_cyclic_path(PlanNode *start, PlanNode *end) {
     bool has_cycle_right = false;
 
     if (start->left) {
-        has_cycle_left = query_plan_has_cyclic_path(start->left, end);
+        has_cycle_left = plan_node_is_reachable(start->left, end);
     }
 
     if (start->right) {
-        has_cycle_right = query_plan_has_cyclic_path(start->right, end);
+        has_cycle_right = plan_node_is_reachable(start->right, end);
     }
 
     if (has_cycle_left || has_cycle_right) {
