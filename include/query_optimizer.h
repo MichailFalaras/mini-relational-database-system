@@ -2,7 +2,6 @@
 #define QUERY_OPTIMIZER_H_
 
 #include <stdint.h>
-#include <stdbool.h>
 
 typedef struct database Database;
 typedef struct table Table;
@@ -19,6 +18,10 @@ typedef struct bound_projection BoundProjection;
 typedef struct bound_insert_value BoundInsertValue;
 typedef struct bound_update_value BoundUpdateValue;
 typedef struct ast_alter_table AlterTableNode;
+typedef struct bound_statement BoundStatement;
+typedef struct abstract_syntax_tree_node ASTNode;
+typedef struct ast_join JoinNode;
+typedef struct ast_order_by OrderByNode;
 
 /* Operation Types. */
 typedef enum plan_node_types {
@@ -49,6 +52,7 @@ typedef enum plan_node_types {
 /* Help Struct for JOIN Projection. */
 typedef struct projection_column {
     Table *table;
+    uint32_t relation_index;
     uint32_t column_index;
 } ProjectionColumn;
 
@@ -85,7 +89,8 @@ typedef struct plan_drop_index {
 } DropIndex;
 
 typedef struct plan_seq_scan {
-    Table *table;
+    Table *table;            // Borrowed
+    uint32_t relation_index; // Relation occurrence in the query
 } SeqScan;
 
 typedef struct plan_index_scan {
@@ -101,7 +106,7 @@ typedef struct plan_filter {
     ExpressionNode *expression;
     // Direct access to columns used in expression
     ProjectionColumn *columns;
-    uint32_t amount_column;
+    uint32_t amount_columns;
 } Filter;
 
 /* SELECT Columns */
@@ -166,10 +171,10 @@ typedef struct plan_offset {
 /* Plan Nodes containing:
  * type: operation type of plan node
  * estimated_cost: estimated cost of plan node's operation
- * union operation: operation specific structs holding
- * important data for each operation
+ * union operation: operation specific structs holding important data for each operation
  * left, right: pointers to potentially 2 children plan nodes of the current plan node
- *              If the node has 1 child, the left pointer will be used */
+ *              If the node has 1 child, the left pointer will be used 
+ * parent: pointer to parent node */
 typedef struct plan_node {
     PlanNodeType type;
     double estimated_cost;
@@ -206,6 +211,48 @@ typedef struct query_plan {
     PlanNode *root;
     uint32_t amount_plan_nodes;
 } QueryPlan;
+
+
+// Plan node creation context that provides everything a type-specific 
+// plan node initialization helper needs
+typedef struct plan_node_creation_context {
+    const BoundStatement *bound_output;
+    ASTNode *root;
+
+    union {
+        struct {
+            uint32_t relation_index;
+        } seq_scan;
+
+        struct {
+            uint32_t relation_index;
+            Index *index;
+            ExpressionNode **key_values;
+            uint32_t num_key_values;
+        } index_scan;
+
+        struct {
+            ExpressionNode *predicate;
+            const ProjectionColumn *columns;
+            uint32_t num_columns;
+        } filter;
+
+        struct {
+            const JoinNode *join;
+        } join;
+
+        struct {
+            ExpressionNode *const *group_expressions;
+            uint32_t num_group_expressions;
+            ExpressionNode *const *aggregate_expressions;
+            uint32_t num_aggregate_expressions;
+        } aggregate;
+
+        struct {
+            const OrderByNode *order_by;
+        } order_by;
+    } operation;
+} PlanNodeCreationContext;
 
 extern QueryPlan *query_plan_init();
 
