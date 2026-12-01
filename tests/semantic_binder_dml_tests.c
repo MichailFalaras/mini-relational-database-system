@@ -256,7 +256,7 @@ int test_bind_select_qualified_columns() {
     int result = 1;
     
     BinderTestFixture binder = {0};
-    BoundStatement bound_result = { .type = BOUND_STATEMENT_SELECT };
+    BoundStatement bound_result = {0};
 
     TestToken tokens[] = {
         {"SELECT", KEYWORD}, {"employees", IDENTIFIER},  {".", PUNCTUATION},
@@ -277,12 +277,14 @@ int test_bind_select_qualified_columns() {
     ASSERT(root->type == AST_SELECT);
 
     // Bind SELECT query
-    ASSERT(bind_select(root, &binder.context, &bound_result.data.projection));
+    ASSERT(bind_statement(root, &binder.db, &bound_result));
+    ASSERT(bound_result.type == BOUND_STATEMENT_SELECT);
+    //ASSERT(bind_select(root, &binder.context, &bound_result.data.projection));
 
     // Verify registered relations
-    ASSERT(binder.context.num_relations == 1);
-    ASSERT(binder.context.relations != NULL);
-    ASSERT(binder.context.relations[0].table == binder.table_ptrs[0]);
+    ASSERT(bound_result.data.projection.num_relations == 1);
+    ASSERT(bound_result.data.projection.relations != NULL);
+    ASSERT(bound_result.data.projection.relations[0].table == binder.table_ptrs[0]);
 
     // Verify projection
     ASSERT(bound_result.data.projection.num_columns == 1);
@@ -2310,7 +2312,7 @@ int test_bind_insert_all_columns_implicit_schema() {
     int result = 1;
 
     BinderTestFixture binder = {0};
-    BoundStatement bound_result = { .type = BOUND_STATEMENT_INSERT };
+    BoundStatement bound_result = {0};
 
     Parser *parser = NULL;
     ASTNode *root = NULL;
@@ -2333,7 +2335,8 @@ int test_bind_insert_all_columns_implicit_schema() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_INSERT);
 
-    ASSERT(bind_insert(root, &binder.context, &bound_result.data.insertion));
+    ASSERT(bind_statement(root, &binder.db, &bound_result));
+    ASSERT(bound_result.type == BOUND_STATEMENT_INSERT);
 
     BoundInsertionValues *insertion = &bound_result.data.insertion;
     InsertNode *insert = &root->node_contents.insert;
@@ -3054,7 +3057,7 @@ int test_bind_update_basic_binding() {
     int result = 1;
     
     BinderTestFixture binder = {0};
-    BoundStatement bound_result = { .type = BOUND_STATEMENT_UPDATE };
+    BoundStatement bound_result = {0};
 
     TestToken tokens[] = {
         {"UPDATE", KEYWORD}, {"employees", IDENTIFIER}, {"SET", KEYWORD}, 
@@ -3075,15 +3078,16 @@ int test_bind_update_basic_binding() {
     ASSERT(root->type == AST_UPDATE);
 
     // Bind UPDATE query
-    ASSERT(bind_update(root, &binder.context, &bound_result.data.update));
+    ASSERT(bind_statement(root, &binder.db, &bound_result));
+    ASSERT(bound_result.type == BOUND_STATEMENT_UPDATE);
 
     BoundUpdateValues *update_values = &bound_result.data.update;
     UpdateNode *update = &root->node_contents.update;
 
     // Validate registered relation
-    ASSERT(binder.context.relations != NULL);
-    ASSERT(binder.context.num_relations == 1);
-    ASSERT(binder.context.relations[0].table != NULL);
+    ASSERT(bound_result.data.update.table != NULL);
+    ASSERT(binder.context.num_relations == 0);
+    ASSERT(binder.table_ptrs[0] != NULL);
 
     // Validate SET AST
     ASSERT(update->set != NULL);
@@ -3104,7 +3108,7 @@ int test_bind_update_basic_binding() {
     ASSERT(column_expr->expression_data.column_value.column_index == 2);
 
     // Validate bound UPDATE metadata
-    ASSERT(update_values->table == binder.context.relations[0].table);
+    ASSERT(update_values->table == binder.table_ptrs[0]);
     ASSERT(update_values->values != NULL);
     ASSERT(update_values->num_values == 1);
 
@@ -4369,7 +4373,7 @@ int test_bind_delete_without_where() {
     int result = 1;
 
     BinderTestFixture binder = {0};
-    BoundStatement bound_result = { .type = BOUND_STATEMENT_DELETE };
+    BoundStatement bound_result = {0};
 
     Parser *parser = NULL;
     ASTNode *root = NULL;
@@ -4387,7 +4391,8 @@ int test_bind_delete_without_where() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_DELETE);
 
-    ASSERT(bind_delete(root, &binder.context, &bound_result.data.delete));
+    ASSERT(bind_statement(root, &binder.db, &bound_result));
+    ASSERT(bound_result.type == BOUND_STATEMENT_DELETE);
 
     DeleteNode *delete = &root->node_contents.delete;
 
@@ -4398,9 +4403,9 @@ int test_bind_delete_without_where() {
     ASSERT(bound_result.data.delete.table == &binder.tables[0]);
     ASSERT(bound_result.data.delete.where == NULL);
 
-    ASSERT(binder.context.num_relations == 1);
-    ASSERT(binder.context.relations[0].table == &binder.tables[0]);
-    ASSERT(binder.context.relations[0].alias[0] == '\0');
+    ASSERT(binder.context.num_relations == 0);
+    ASSERT(bound_result.data.delete.table == &binder.tables[0]);
+    ASSERT(binder.context.relations == NULL);
 
     result = 0;
 
