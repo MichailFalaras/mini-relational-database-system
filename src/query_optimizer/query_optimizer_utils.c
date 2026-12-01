@@ -43,7 +43,16 @@ bool build_plan_insert(QueryPlan *plan, PlanNodeCreationContext *context) {
         return false;
     }
 
-    
+    PlanNode *node = plan_node_create(PLAN_INSERT, context);
+
+    if (!node) {
+        return false;
+    }
+
+    if (!query_plan_set_root(plan, node)) {
+        plan_node_free(node);
+        return false;
+    }
 
     return true;
 }
