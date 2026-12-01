@@ -12,7 +12,7 @@ bool bind_statement(ASTNode *root, Database *db, BoundStatement *out_statement) 
     if (!root || 
         root->type < AST_SELECT ||
         root->type > AST_DROP_INDEX ||
-        !db || !db->catalog || !db->pager) {
+        !db) {
         printf("bind_statement: Invalid inputs.\n");
         return false;
     }
