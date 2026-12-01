@@ -13,6 +13,145 @@
 #include "../../include/table.h"
 
 
+/* ---------- QueryPlan Creation utilities ---------- */
+
+bool build_plan_select(QueryPlan *plan, PlanNodeCreationContext *context) {
+    if (!plan || plan->root || plan->amount_plan_nodes != 0) {
+        return false;
+    }
+
+    if (!context || 
+        !context->root || context->root->type != AST_SELECT || 
+        !context->bound_output || context->bound_output->type != BOUND_STATEMENT_SELECT) {
+        return false;
+    }
+
+
+
+
+    return true;
+}
+
+bool build_plan_insert(QueryPlan *plan, PlanNodeCreationContext *context) {
+    if (!plan || plan->root || plan->amount_plan_nodes != 0) {
+        return false;
+    }
+
+    if (!context || 
+        !context->root || context->root->type != AST_INSERT || 
+        !context->bound_output || context->bound_output->type != BOUND_STATEMENT_INSERT) {
+        return false;
+    }
+
+    
+
+    return true;
+}
+
+bool build_plan_update(QueryPlan *plan, PlanNodeCreationContext *context) {
+    if (!plan || plan->root || plan->amount_plan_nodes != 0) {
+        return false;
+    }
+
+    if (!context || 
+        !context->root || context->root->type != AST_UPDATE || 
+        !context->bound_output || context->bound_output->type != BOUND_STATEMENT_UPDATE) {
+        return false;
+    }
+
+    return true;
+}
+
+bool build_plan_delete(QueryPlan *plan, PlanNodeCreationContext *context) {
+    if (!plan || plan->root || plan->amount_plan_nodes != 0) {
+        return false;
+    }
+
+    if (!context || 
+        !context->root || context->root->type != AST_DELETE || 
+        !context->bound_output || context->bound_output->type != BOUND_STATEMENT_DELETE) {
+        return false;
+    }
+
+
+    return true;
+}
+
+bool build_ddl_plan(QueryPlan *plan, PlanNodeCreationContext *context) {
+    if (!plan || plan->root || plan->amount_plan_nodes != 0) {
+        return false;
+    }
+
+    if (!context || !context->root || !context->bound_output) {
+        return false;
+    }
+
+    PlanNode *node = NULL;
+
+    switch (context->root->type) {
+        case AST_CREATE_TABLE:
+            if (context->bound_output->type != BOUND_STATEMENT_CREATE_TABLE) {
+                return false;
+            }
+
+            node = plan_node_create(PLAN_CREATE_TABLE, context);
+            break;
+
+        case AST_DROP_TABLE:
+            if (context->bound_output->type != BOUND_STATEMENT_DROP_TABLE) {
+                return false;
+            }
+
+            node = plan_node_create(PLAN_DROP_TABLE, context);
+            break;
+        
+        case AST_ALTER_TABLE:
+            if (context->bound_output->type != BOUND_STATEMENT_ALTER_TABLE) {
+                return false;
+            }
+
+            node = plan_node_create(PLAN_ALTER_TABLE, context);
+            break;
+
+        case AST_TRUNCATE_TABLE:
+            if (context->bound_output->type != BOUND_STATEMENT_TRUNCATE_TABLE) {
+                return false;
+            }
+
+            node = plan_node_create(PLAN_TRUNCATE_TABLE, context);
+            break;
+
+        case AST_CREATE_INDEX:
+            if (context->bound_output->type != BOUND_STATEMENT_CREATE_INDEX) {
+                return false;
+            }
+
+            node = plan_node_create(PLAN_CREATE_INDEX, context);
+            break;
+
+        case AST_DROP_INDEX:
+            if (context->bound_output->type != BOUND_STATEMENT_DROP_INDEX) {
+                return false;
+            }
+
+            node = plan_node_create(PLAN_DROP_INDEX, context);
+            break;
+
+        default:
+            return false;
+    }
+
+    if (!query_plan_set_root(plan, node)) {
+        plan_node_free(node);
+        return false;
+    }
+
+    return true;
+}
+
+
+/* ---------- PlanNode Creation & Validation utilities ---------- */
+
 // Create PlanNode struct and initialize common values
 PlanNode *plan_node_create(PlanNodeType type, const PlanNodeCreationContext *context) {
     if (type < PLAN_CREATE_TABLE || type > PLAN_OFFSET) {
@@ -398,6 +537,9 @@ bool plan_filter_columns_match_table(const Table *table, const ProjectionColumn 
     return true;
 }
 
+
+/* ---------- PlanNode Operation-specific Initializers ---------- */
+
 // Type-specific PlanNode initialization helpers
 bool plan_node_init_projection(PlanNode *node, const BoundProjection *bound_projection) {
     if (!node || node->type != PLAN_PROJECT || !bound_projection) {
@@ -685,8 +827,6 @@ bool plan_node_init_aggregate(PlanNode *node, ExpressionNode *const *group_expre
         return false;
     }
 
-    Aggregate *agg = &node->operation.plan_aggregate;
-
     if (num_group_expressions > 0) {
         if ((size_t)num_group_expressions > SIZE_MAX / sizeof(ExpressionNode *)) {
             return false;
@@ -753,7 +893,6 @@ bool plan_node_init_order_by(PlanNode *node, const OrderByNode *order_by) {
         return false;
     }
 
-    OrderBy *op = &node->operation.plan_order_by;
     uint32_t count = order_by->num_column_refs;
 
     if ((size_t)count > SIZE_MAX / sizeof(ExpressionNode *) ||
@@ -818,6 +957,9 @@ bool plan_node_init_offset(PlanNode *node, const OffsetNode *offset) {
     node->operation.plan_offset.offset = offset->offset;
     return true;
 }
+
+
+/* ---------- PlanNode utilities ---------- */
 
 // Sum up the total number of nodes in a plan node subtree
 uint32_t plan_node_count(const PlanNode *node, bool *success) {

@@ -12,7 +12,7 @@ typedef struct plan_node_creation_context PlanNodeCreationContext;
 
 typedef struct bound_projection BoundProjection;
 typedef struct bound_insertion_values BoundInsertionValues;
-typedef struct bound_update_value BoundUpdateValues;
+typedef struct bound_update_values BoundUpdateValues;
 typedef struct bound_delete_values BoundDeleteValues;
 typedef struct bound_create_table BoundCreateTable;
 typedef struct bound_drop_table BoundDropTable;
@@ -26,8 +26,24 @@ typedef struct ast_order_by OrderByNode;
 typedef struct ast_limit LimitNode;
 typedef struct ast_offset OffsetNode;
 
+typedef struct table Table;
+typedef struct index Index;
+typedef struct expression_node ExpressionNode;
 
-/* ---------- PlanNode Utilities ---------- */
+/* ---------- QueryPlan Creation utilities ---------- */
+
+bool build_plan_select(QueryPlan *plan, PlanNodeCreationContext *context);
+
+bool build_plan_insert(QueryPlan *plan, PlanNodeCreationContext *context);
+
+bool build_plan_update(QueryPlan *plan, PlanNodeCreationContext *context);
+
+bool build_plan_delete(QueryPlan *plan, PlanNodeCreationContext *context);
+
+bool build_ddl_plan(QueryPlan *plan, PlanNodeCreationContext *context);
+
+
+/* ---------- PlanNode Creation & Validation utilities ---------- */
 
 // Create PlanNode struct and initialize common values
 PlanNode *plan_node_create(PlanNodeType type, const PlanNodeCreationContext *context);
@@ -43,7 +59,9 @@ bool plan_filter_columns_match_projection(const BoundProjection *projection,
 bool plan_filter_columns_match_table(const Table *table, const ProjectionColumn *columns,
     uint32_t num_columns);
 
-// Type-specific PlanNode initialization helpers
+
+/* ---------- PlanNode Operation-specific Initializers ---------- */
+
 bool plan_node_init_projection(PlanNode *node, const BoundProjection *bound_projection);
 
 bool plan_node_init_insert(PlanNode *node, const BoundInsertionValues *bound_insertion_values);
@@ -83,6 +101,9 @@ bool plan_node_init_order_by(PlanNode *node, const OrderByNode *order_by);
 bool plan_node_init_limit(PlanNode *node, const LimitNode *limit);
 
 bool plan_node_init_offset(PlanNode *node, const OffsetNode *offset);
+
+
+/* ---------- PlanNode utilities ---------- */
 
 // Sum up the total number of nodes in a plan node subtree
 uint32_t plan_node_count(const PlanNode *node, bool *success);
