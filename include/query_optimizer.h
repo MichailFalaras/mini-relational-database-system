@@ -233,7 +233,7 @@ typedef struct plan_node_creation_context {
 
         struct {
             ExpressionNode *predicate;
-            const ProjectionColumn *columns;
+            ProjectionColumn *columns;
             uint32_t num_columns;
         } filter;
 
@@ -255,6 +255,9 @@ typedef struct plan_node_creation_context {
 } PlanNodeCreationContext;
 
 extern QueryPlan *query_plan_init();
+
+// Construct a QueryPlan from the AST and the semantic binder's output
+extern QueryPlan *query_plan_build(ASTNode *root, BoundStatement *bound_output);
 
 extern void query_plan_free(QueryPlan *query_plan);
 
