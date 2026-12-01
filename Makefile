@@ -22,6 +22,7 @@ SRC := $(wildcard $(SRC_DIR)/ast/*.c) \
 		$(wildcard $(SRC_DIR)/index/*.c) \
 		$(wildcard $(SRC_DIR)/pager/*.c) \
 		$(wildcard $(SRC_DIR)/parser/*.c) \
+		$(wildcard $(SRC_DIR)/query_optimizer/*.c) \
 		$(wildcard $(SRC_DIR)/row/*.c) \
 		$(wildcard $(SRC_DIR)/schema/*.c) \
 		$(wildcard $(SRC_DIR)/semantic_binder/*.c) \
