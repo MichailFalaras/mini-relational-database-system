@@ -121,10 +121,6 @@ bool build_plan_scan(QueryPlan *plan, PlanNode *parent, Table *table, Expression
 
 /* ---------- QueryPlan Creation utilities ---------- */
 
-// Finds an index compatible with an ordered set of columns
-Index *find_index_for_columns(const Table *table, const uint32_t *column_ids, uint32_t num_columns,
-    bool *is_exact);
-
 // Analyzes an expression and constructs an access-path PlanNode
 PlanNode *choose_access_path(Table *table, ExpressionNode *predicate, PlanNodeCreationContext *context);
 

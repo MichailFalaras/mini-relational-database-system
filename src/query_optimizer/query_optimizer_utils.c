@@ -837,56 +837,6 @@ bool build_plan_scan(QueryPlan *plan, PlanNode *parent, Table *table, Expression
 
 /* ---------- QueryPlan Creation utilities ---------- */
 
-// Finds an index compatible with an ordered set of columns
-Index *find_index_for_columns(const Table *table, const uint32_t *column_ids, uint32_t num_columns,
-    bool *is_exact) {
-    if (!table || !table->table_schema || !table->is_materialized || 
-        !table->primary_index || 
-        (table->total_secondary_indexes > 0 && !table->secondary_indexes)) {
-        return NULL;
-    }
-
-    if (!column_ids || num_columns == 0) {
-        return NULL;
-    }
-
-    // Check all indexes for exact key match
-    if (index_key_matches_key(table->primary_index, column_ids, num_columns)) {
-        return table->primary_index;
-    }
-
-    for (uint32_t i = 0; i < table->total_secondary_indexes; i++) {
-        Index *index = table->secondary_indexes[i];
-
-        if (!index) {
-            return NULL;
-        }
-
-        if (index_key_matches_key(table->secondary_indexes[i], column_ids, num_columns)) {
-            return table->secondary_indexes[i];
-        }
-    }
-
-    // Check all indexes for prefix key match
-    if (index_key_matches_prefix(table->primary_index, column_ids, num_columns)) {
-        return table->primary_index;
-    }
-
-    for (uint32_t i = 0; i < table->total_secondary_indexes; i++) {
-        Index *index = table->secondary_indexes[i];
-
-        if (!index) {
-            return NULL;
-        }
-
-        if (index_key_matches_prefix(table->secondary_indexes[i], column_ids, num_columns)) {
-            return table->secondary_indexes[i];
-        }
-    }
-
-    return NULL;
-}
-
 // Analyzes an expression and constructs an access-path PlanNode
 PlanNode *choose_access_path(Table *table, ExpressionNode *predicate, PlanNodeCreationContext *context) {
     if (!table || !context) {
