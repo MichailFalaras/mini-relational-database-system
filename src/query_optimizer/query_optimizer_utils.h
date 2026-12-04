@@ -29,6 +29,79 @@ typedef struct ast_offset OffsetNode;
 typedef struct table Table;
 typedef struct index Index;
 typedef struct expression_node ExpressionNode;
+typedef enum operator_type OperatorType;
+
+typedef enum index_predicate_type IndexPredicateType;
+typedef struct index_predicate_term IndexPredicateTerm;
+typedef struct index_scan_selection IndexScanSelection;
+
+
+/* ---------- Index Scan Selection Metadata & Utilities ---------- */
+
+
+typedef struct index_predicate_collection {
+    IndexPredicateTerm *terms;
+    uint32_t count;
+    uint32_t capacity;
+} IndexPredicateCollection;
+
+typedef enum column_bounds_status {
+    COLUMN_BOUNDS_OK,
+    COLUMN_BOUNDS_EMPTY,
+    COLUMN_BOUNDS_ERROR
+} ColumnBoundsStatus;
+
+// Record a column's equality or lower and/or upper bounds (Borrowed pointers)
+typedef struct index_column_bounds {
+    const IndexPredicateTerm *equality;
+    const IndexPredicateTerm *lower;
+    const IndexPredicateTerm *upper;
+
+    bool is_null;
+    bool is_not_null;
+} IndexColumnBounds;
+
+typedef enum index_selection_status {
+    INDEX_SELECTION_FOUND,
+    INDEX_SELECTION_NO_INDEX,
+    INDEX_SELECTION_EMPTY,
+    INDEX_SELECTION_ERROR
+} IndexSelectionStatus;
+
+
+// Append a new predicate term to the collection
+bool index_predicate_append(IndexPredicateCollection *collection, uint32_t column_index,
+    IndexPredicateType type, const ExpressionNode *value);
+
+// Deallocate helper collection
+void index_predicate_collection_free(IndexPredicateCollection *collection);
+
+// Deallocate index scan helper
+void index_scan_selection_free(IndexScanSelection *selection);
+
+// Normalize expressions to the format: column OP value, before storing them in the collection
+OperatorType reverse_comparison_operator(OperatorType op);
+
+// Convert normalized operator types to predicate types
+bool operator_to_index_predicate(OperatorType op, IndexPredicateType *result);
+
+// Extract and validate a bound column index
+bool extract_scan_column(const ExpressionNode *expr, const Table *table, uint32_t *column_index);
+
+// Validate that a literal is non-NULL
+bool is_non_null_literal(const ExpressionNode *expr);
+
+// Recursively collect the indexable predicates from the WHERE predicate 
+bool collect_indexable_predicates(const Table *table, const ExpressionNode *predicate,
+    IndexPredicateCollection *collection);
+
+// Find a column's equality term or lower and/or upper bounds in a range
+ColumnBoundsStatus find_column_bounds(const IndexPredicateCollection *collection, uint32_t column_index, 
+    IndexColumnBounds *bounds);
+    
+// Return matching index that will be used by the Index Scan node
+IndexSelectionStatus select_matching_index(const Table *table, IndexPredicateCollection *collection,
+    IndexScanSelection *selection);
 
 /* ---------- QueryPlan Creation utilities ---------- */
 
@@ -40,7 +113,20 @@ bool build_plan_update(QueryPlan *plan, PlanNodeCreationContext *context);
 
 bool build_plan_delete(QueryPlan *plan, PlanNodeCreationContext *context);
 
-bool build_ddl_plan(QueryPlan *plan, PlanNodeCreationContext *context);
+bool build_plan_ddl(QueryPlan *plan, PlanNodeCreationContext *context);
+
+bool build_plan_scan(QueryPlan *plan, PlanNode *parent, Table *table, ExpressionNode *predicate,
+    PlanNodeCreationContext *context);
+
+
+/* ---------- QueryPlan Creation utilities ---------- */
+
+// Finds an index compatible with an ordered set of columns
+Index *find_index_for_columns(const Table *table, const uint32_t *column_ids, uint32_t num_columns,
+    bool *is_exact);
+
+// Analyzes an expression and constructs an access-path PlanNode
+PlanNode *choose_access_path(Table *table, ExpressionNode *predicate, PlanNodeCreationContext *context);
 
 
 /* ---------- PlanNode Creation & Validation utilities ---------- */
@@ -84,8 +170,8 @@ bool plan_node_init_drop_index(PlanNode *node, const BoundDropIndex *bound_drop_
 
 bool plan_node_init_seq_scan(PlanNode *node, Table *table, uint32_t relation_index);
 
-bool plan_node_init_index_scan(PlanNode *node, Table *table, Index *index,
-    ExpressionNode *const *key_values, uint32_t num_key_values, uint32_t relation_index);
+bool plan_node_init_index_scan(PlanNode *node, Table *table, const IndexScanSelection *selection,
+    uint32_t relation_index);
 
 bool plan_node_init_join(PlanNode *node, const JoinNode *join);
 

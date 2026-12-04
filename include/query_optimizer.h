@@ -2,6 +2,7 @@
 #define QUERY_OPTIMIZER_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 typedef struct database Database;
 typedef struct table Table;
@@ -93,12 +94,57 @@ typedef struct plan_seq_scan {
     uint32_t relation_index; // Relation occurrence in the query
 } SeqScan;
 
+/* ---------- Index Scan Metadata ---------- */
+
+typedef enum index_predicate_type {
+    INDEX_PRED_EQ,
+    INDEX_PRED_LT,
+    INDEX_PRED_LTE,
+    INDEX_PRED_GT,
+    INDEX_PRED_GTE,
+    INDEX_PRED_IS_NULL,
+    INDEX_PRED_IS_NOT_NULL
+} IndexPredicateType;
+
+typedef struct index_predicate_term {
+    uint32_t column_index;
+    IndexPredicateType type;
+
+    // NULL for IS NULL and IS NOT NULL.
+    // Otherwise points to an existing literal expression.
+    const ExpressionNode *value;
+} IndexPredicateTerm;
+
+typedef struct index_scan_selection {
+    Index *index; // Borrowed
+
+    // Equality prefix in index-key order
+    IndexPredicateTerm *equality_terms;
+    uint32_t num_equality_terms;
+
+    // Range metadata
+    bool has_range;
+    uint32_t range_column_index;
+
+    bool has_lower_bound;
+    IndexPredicateTerm lower_bound;
+
+    bool has_upper_bound;
+    IndexPredicateTerm upper_bound;
+
+    bool is_not_null_range;
+
+    // Whether equality-like predicates constrain
+    // the complete index key
+    bool is_exact;
+} IndexScanSelection;
+
+
 typedef struct plan_index_scan {
     Table *table;                   // Borrowed
-    Index *index;                   // Borrowed
-    ExpressionNode **key_values;    // Owned array of borrowed expressions
-    uint32_t num_key_values;
-    uint32_t relation_index;        // Relation occurrence in the query
+    uint32_t relation_index;        // Relation occurrence
+
+    IndexScanSelection selection;   // Owned metadata
 } IndexScan;
 
 /* WHERE Condition */
@@ -226,9 +272,9 @@ typedef struct plan_node_creation_context {
 
         struct {
             uint32_t relation_index;
-            Index *index;
-            ExpressionNode **key_values;
-            uint32_t num_key_values;
+
+            // Borrowed during plan node initialization
+            const IndexScanSelection *selection;
         } index_scan;
 
         struct {
@@ -253,6 +299,7 @@ typedef struct plan_node_creation_context {
         } order_by;
     } operation;
 } PlanNodeCreationContext;
+
 
 extern QueryPlan *query_plan_init();
 

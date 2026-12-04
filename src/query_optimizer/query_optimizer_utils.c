@@ -13,6 +13,565 @@
 #include "../../include/table.h"
 
 
+/* ---------- Index Scan Selection Metadata & Utilities ---------- */
+
+// Append a new predicate term to the collection
+bool index_predicate_append(IndexPredicateCollection *collection, uint32_t column_index,
+    IndexPredicateType type, const ExpressionNode *value) {
+    if (!collection || type < INDEX_PRED_EQ || type > INDEX_PRED_IS_NOT_NULL) {
+        return false;
+    }
+
+    if (type != INDEX_PRED_IS_NULL && type != INDEX_PRED_IS_NOT_NULL && !value) {
+        return false;
+    }
+
+    // Extend collection of predicates if capacity is full
+    if (collection->count == collection->capacity) {
+        uint32_t new_capacity = collection->capacity == 0 ? 8 : collection->capacity * 2;
+
+        if (new_capacity < collection->capacity ||
+            (size_t)new_capacity > SIZE_MAX / sizeof(IndexPredicateTerm)) {
+            return false;
+        }
+
+        IndexPredicateTerm *new_terms = (IndexPredicateTerm *) realloc(
+            collection->terms,
+            (size_t)new_capacity * sizeof(IndexPredicateTerm)
+        );
+
+        if (!new_terms) {
+            return false;
+        }
+
+        collection->terms = new_terms;
+        collection->capacity = new_capacity;
+    }
+
+    collection->terms[collection->count++] = (IndexPredicateTerm) {
+        .column_index = column_index,
+        .type = type,
+        .value = value
+    };
+
+    return true;
+}
+
+// Deallocate helper collection
+void index_predicate_collection_free(IndexPredicateCollection *collection) {
+    if (!collection) {
+        return;
+    }
+
+    free(collection->terms);
+    *collection = (IndexPredicateCollection) {0};
+}
+
+// Deallocate index scan helper
+void index_scan_selection_free(IndexScanSelection *selection) {
+    if (!selection) {
+        return;
+    }
+
+    free(selection->equality_terms);
+    *selection = (IndexScanSelection){0};
+}
+
+
+// Normalize expressions to the format: column OP value, before storing them in the collection
+OperatorType reverse_comparison_operator(OperatorType op) {
+    switch (op) {
+        case OP_EQ:  return OP_EQ;
+        case OP_LT:  return OP_GT;
+        case OP_LTE: return OP_GTE;
+        case OP_GT:  return OP_LT;
+        case OP_GTE: return OP_LTE;
+        default:     return OP_ERROR;
+    }
+}
+
+// Convert normalized operator types to predicate types
+bool operator_to_index_predicate(OperatorType op, IndexPredicateType *result) {
+    if (!result) {
+        return false;
+    }
+
+    switch (op) {
+        case OP_EQ:
+            *result = INDEX_PRED_EQ;
+            return true;
+
+        case OP_LT:
+            *result = INDEX_PRED_LT;
+            return true;
+
+        case OP_LTE:
+            *result = INDEX_PRED_LTE;
+            return true;
+
+        case OP_GT:
+            *result = INDEX_PRED_GT;
+            return true;
+
+        case OP_GTE:
+            *result = INDEX_PRED_GTE;
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+// Extract and validate a bound column index
+bool extract_scan_column(const ExpressionNode *expr, const Table *table, uint32_t *column_index) {
+    if (!expr || expr->type != EXPR_COLUMN_REF || !table || !table->table_schema || !column_index) {
+        return false;
+    }
+
+    const ColumnRef *column = &expr->expression_data.column_value;
+
+    if (column->relation_index != 0 || column->column_index < 0 ||
+        (uint32_t)column->column_index >= table->table_schema->num_columns) {
+        return false;
+    }
+
+    *column_index = (uint32_t)column->column_index;
+    return true;
+}
+
+// Validate that a literal is non-NULL
+bool is_non_null_literal(const ExpressionNode *expr) {
+    if (!expr || expr->type != EXPR_LITERAL) {
+        return false;
+    }
+
+    const Literal *literal = &expr->expression_data.literal_value;
+
+    return !literal->is_untyped_null &&
+           literal->literal &&
+           !literal->literal->null_val;
+}
+
+// Recursively collect the indexable predicates from the WHERE predicate 
+bool collect_indexable_predicates(const Table *table, const ExpressionNode *predicate,
+    IndexPredicateCollection *collection) {
+    if (!table || !predicate || !collection) {
+        return false;
+    }
+
+    switch (predicate->type) {
+
+        case EXPR_BINARY: {
+            const Binary *binary = &predicate->expression_data.binary_expr;
+
+            const ExpressionNode *left = binary->left_operand;
+            const ExpressionNode *right = binary->right_operand;
+
+            if (!left || !right) {
+                return false;
+            }
+
+            // AND: both conditions must hold
+            // Therefore, both subtrees can be analyzed safely
+            if (binary->op == OP_AND) {
+                return collect_indexable_predicates(table, left, collection) &&
+                       collect_indexable_predicates(table, right, collection);
+            }
+
+            // OR: neither individual branch is necessarily true
+            // Ignore the whole subtree for index extraction
+            if (binary->op == OP_OR) {
+                return true;
+            }
+
+            // Reject unsupported operators, such as !=
+            IndexPredicateType predicate_type = {0};
+
+            if (!operator_to_index_predicate(binary->op, &predicate_type)) {
+                return true;
+            }
+
+            const ExpressionNode *column_expr = NULL;
+            const ExpressionNode *literal_expr = NULL;
+
+            if (left->type == EXPR_COLUMN_REF && right->type == EXPR_LITERAL) {
+                column_expr = left;
+                literal_expr = right;
+            }
+            else if (left->type == EXPR_LITERAL && right->type == EXPR_COLUMN_REF) {
+                column_expr = right;
+                literal_expr = left;
+
+                // Reverse comparison direction.
+                OperatorType reversed = reverse_comparison_operator(binary->op);
+
+                if (!operator_to_index_predicate(reversed, &predicate_type)) {
+                    return true;
+                }
+            }
+            else {
+                return true;
+            }
+
+            uint32_t column_index = 0;
+
+            if (!extract_scan_column(column_expr, table, &column_index)) {
+                return true;
+            }
+
+            if (!is_non_null_literal(literal_expr)) {
+                return true;
+            }
+
+            return index_predicate_append(collection, column_index, predicate_type, literal_expr);
+        }
+
+        case EXPR_BETWEEN: {
+            const Between *between = &predicate->expression_data.between_expr;
+
+            if (!between->operand || !between->lower || !between->upper) {
+                return false;
+            }
+
+            uint32_t column_index = 0;
+
+            if (!extract_scan_column(between->operand, table, &column_index)) {
+                return true;
+            }
+
+            if (!is_non_null_literal(between->lower) ||
+                !is_non_null_literal(between->upper)) {
+                return true;
+            }
+
+            // BETWEEN is inclusive on both ends.
+            if (!index_predicate_append(collection, column_index, INDEX_PRED_GTE, between->lower)) {
+                return false;
+            }
+
+            return index_predicate_append(collection, column_index, INDEX_PRED_LTE, between->upper);
+        }
+
+        case EXPR_IS_NULL: {
+            const IsNull *is_null = &predicate->expression_data.is_null_expr;
+
+            uint32_t column_index = 0;
+
+            if (!extract_scan_column(is_null->operand, table, &column_index)) {
+                return true;
+            }
+
+            return index_predicate_append(collection, column_index, INDEX_PRED_IS_NULL, NULL);
+        }
+
+        case EXPR_IS_NOT_NULL: {
+            const IsNotNull *is_not_null = &predicate->expression_data.is_not_null_expr;
+
+            uint32_t column_index = 0;
+
+            if (!extract_scan_column(is_not_null->operand, table, &column_index)) {
+                return true;
+            }
+
+            return index_predicate_append(collection, column_index, INDEX_PRED_IS_NOT_NULL, NULL);
+        }
+
+        // NOT, IN, functions, standalone literals, etc.
+        // Leave these for PLAN_FILTER.
+        default:
+            return true;
+    }
+}
+
+// Find a column's equality term or lower and/or upper bounds in a range
+ColumnBoundsStatus find_column_bounds(const IndexPredicateCollection *collection, uint32_t column_index, 
+    IndexColumnBounds *bounds) {
+    if (!collection || !bounds ||
+        (collection->count > 0 && !collection->terms)) {
+        return COLUMN_BOUNDS_ERROR;
+    }
+
+    *bounds = (IndexColumnBounds) {0};
+
+    // Initially, look for an equality or IS NULL predicate
+    for (uint32_t i = 0; i < collection->count; i++) {
+        const IndexPredicateTerm *term = &collection->terms[i];
+
+        if (term->column_index != column_index) {
+            continue;
+        }
+
+        switch (term->type) {
+            case INDEX_PRED_EQ:
+                if (!bounds->equality) {
+                    bounds->equality = term;
+                }
+                break;
+
+            case INDEX_PRED_IS_NULL:
+                bounds->is_null = true;
+                break;
+
+            case INDEX_PRED_IS_NOT_NULL:
+                bounds->is_not_null = true;
+                break;
+
+            case INDEX_PRED_GT:
+            case INDEX_PRED_GTE: {
+                if (!bounds->lower) {
+                    bounds->lower = term;
+                    break;
+                }
+
+                const Value *old_value = bounds->lower->value->expression_data.literal_value.literal;
+                const Value *new_value = term->value->expression_data.literal_value.literal;
+
+                int comparison;
+
+                if (!value_compare(old_value, new_value, &comparison)) {
+                    return COLUMN_BOUNDS_ERROR;
+                }
+
+                // Select the larger lower bound among the current and the new lower bound
+                if (comparison < 0 ||
+                    (comparison == 0 && term->type == INDEX_PRED_GT &&
+                    bounds->lower->type == INDEX_PRED_GTE)) {
+                    bounds->lower = term;
+                }
+                break;
+            }
+
+            case INDEX_PRED_LT:
+            case INDEX_PRED_LTE: {
+                if (!bounds->upper) {
+                    bounds->upper = term;
+                    break;
+                }
+
+                const Value *old_value = bounds->upper->value->expression_data.literal_value.literal;
+                const Value *new_value = term->value->expression_data.literal_value.literal;
+
+                int comparison;
+
+                if (!value_compare(old_value, new_value, &comparison)) {
+                    return COLUMN_BOUNDS_ERROR;
+                }
+
+                // Select the smaller upper bound among the current and the new upper bound
+                if (comparison > 0 ||
+                    (comparison == 0 && term->type == INDEX_PRED_LT &&
+                    bounds->upper->type == INDEX_PRED_LTE)) {
+                    bounds->upper = term;
+                }
+                break;
+            }
+
+            default:
+                break;
+        }    
+    }
+
+    if (bounds->lower && bounds->upper) {
+        const Value *lower = bounds->lower->value->expression_data.literal_value.literal;
+        const Value *upper = bounds->upper->value->expression_data.literal_value.literal;
+
+        int comparison = 0;
+
+        if (!value_compare(lower, upper, &comparison)) {
+            return COLUMN_BOUNDS_ERROR;
+        }
+
+        bool lower_exclusive = bounds->lower->type == INDEX_PRED_GT;
+        bool upper_exclusive = bounds->upper->type == INDEX_PRED_LT;
+
+        if (comparison > 0 ||
+            (comparison == 0 && (lower_exclusive || upper_exclusive))) {
+            return COLUMN_BOUNDS_EMPTY;
+        }
+    }
+
+    return COLUMN_BOUNDS_OK;
+}
+
+// Return matching index that will be used by the Index Scan node
+IndexSelectionStatus select_matching_index(const Table *table, IndexPredicateCollection *collection,
+    IndexScanSelection *selection) {
+    if (!table || !table->table_schema || !table->primary_index ||
+        (table->total_secondary_indexes > 0 && !table->secondary_indexes) ||
+        table->total_secondary_indexes > MAX_INDEXES ||
+        !collection || !selection || (collection->count > 0 && !collection->terms)) {
+        return INDEX_SELECTION_ERROR;
+    }
+
+    // Require an initially empty output.
+    if (selection->index || selection->equality_terms ||
+        selection->num_equality_terms != 0 ||
+        selection->has_range) {
+        return INDEX_SELECTION_ERROR;
+    }
+
+    if (collection->count == 0) {
+        return INDEX_SELECTION_NO_INDEX;
+    }
+
+    Index *best_index = NULL;
+    uint32_t best_equality_columns = 0;
+    bool best_has_range = false;
+
+
+    // Identify the preferred index for scanning
+    for (uint32_t i = 0; i <= table->total_secondary_indexes; i++) {
+        Index *index = (i == 0) ? table->primary_index : table->secondary_indexes[i - 1];
+
+        if (!index || !index->key || !index->key->column_index_array ||
+            index->key->num_columns == 0) {
+            return INDEX_SELECTION_ERROR;
+        }
+
+        uint32_t equality_columns = 0;
+        bool has_range = false;
+
+        // Traverse the index key's columns in order
+        for (uint32_t j = 0; j < index->key->num_columns; j++) {
+            uint32_t column_index = index->key->column_index_array[j];
+
+            IndexColumnBounds bounds = {0};
+
+            ColumnBoundsStatus status = find_column_bounds(collection, column_index, &bounds);
+
+            if (status == COLUMN_BOUNDS_ERROR) {
+                return INDEX_SELECTION_ERROR;
+            }
+
+            if (status == COLUMN_BOUNDS_EMPTY) {
+                return INDEX_SELECTION_EMPTY;
+            }
+
+            // Equality or IS NULL allows searching the next key column
+            if (bounds.equality || bounds.is_null) {
+                equality_columns++;
+                continue;
+            }
+            
+            // Range conditions stop the leading-key matching process
+            if (bounds.lower || bounds.upper || bounds.is_not_null) {
+                has_range = true;
+                break;
+            }
+
+            // No matching predicate for this key column
+            break;
+        }
+
+        // No usable leading column index
+        if (equality_columns == 0 && !has_range) {
+            continue;
+        }
+    
+        // Heuristic rules:
+        // i) Prefer more equality-prefix columns
+        // ii) On ties, prefer an additional range condition
+        if (!best_index ||
+            equality_columns > best_equality_columns || 
+            (equality_columns == best_equality_columns && has_range && !best_has_range)) {
+            
+            best_index = index;
+            best_equality_columns = equality_columns;
+            best_has_range = has_range;
+        }
+    }  
+
+    if (!best_index) {
+        return INDEX_SELECTION_NO_INDEX;
+    }
+
+    // Populate the chosen index's metadata
+    IndexScanSelection candidate = {0};
+    
+    candidate.index = best_index;
+    candidate.num_equality_terms = best_equality_columns;
+
+    if (best_equality_columns > 0) {
+        candidate.equality_terms = 
+            (IndexPredicateTerm *) calloc(best_equality_columns, sizeof(IndexPredicateTerm));
+
+        if (!candidate.equality_terms) {
+            return INDEX_SELECTION_ERROR;
+        }
+    }
+
+    // Revisit each equality-prefix column in index order
+    for (uint32_t j = 0; j < best_equality_columns; j++) {
+        uint32_t column_index = best_index->key->column_index_array[j];
+
+        IndexColumnBounds bounds = {0};
+
+        if (find_column_bounds(collection, column_index, &bounds) != COLUMN_BOUNDS_OK) {
+            index_scan_selection_free(&candidate);
+            return INDEX_SELECTION_ERROR;
+        }
+
+        if (bounds.equality) {
+            candidate.equality_terms[j] = *bounds.equality;
+        }
+        else if (bounds.is_null) {
+            candidate.equality_terms[j] =
+                (IndexPredicateTerm) {
+                    .column_index = column_index,
+                    .type = INDEX_PRED_IS_NULL,
+                    .value = NULL
+                };
+        }
+        else {
+            index_scan_selection_free(&candidate);
+            return INDEX_SELECTION_ERROR;
+        }
+    }
+
+    // The range, if present, follows the equality prefix
+    if (best_has_range) {
+        uint32_t range_position = best_equality_columns;
+
+        if (range_position >= best_index->key->num_columns) {
+            index_scan_selection_free(&candidate);
+            return INDEX_SELECTION_ERROR;
+        }
+
+        uint32_t column_index = best_index->key->column_index_array[range_position];
+
+        IndexColumnBounds bounds = {0};
+
+        if (find_column_bounds(collection, column_index, &bounds) != COLUMN_BOUNDS_OK) {
+            index_scan_selection_free(&candidate);
+            return INDEX_SELECTION_ERROR;
+        }
+
+        candidate.has_range = true;
+        candidate.range_column_index = column_index;
+
+        if (bounds.lower) {
+            candidate.has_lower_bound = true;
+            candidate.lower_bound = *bounds.lower;
+        }
+
+        if (bounds.upper) {
+            candidate.has_upper_bound = true;
+            candidate.upper_bound = *bounds.upper;
+        }
+
+        candidate.is_not_null_range = bounds.is_not_null;
+    }
+
+    candidate.is_exact = 
+        !candidate.has_range && candidate.num_equality_terms == best_index->key->num_columns;
+
+    // Transfer the completed selection to the caller
+    *selection = candidate;
+
+    return INDEX_SELECTION_FOUND;
+}
+
+
 /* ---------- QueryPlan Creation utilities ---------- */
 
 bool build_plan_select(QueryPlan *plan, PlanNodeCreationContext *context) {
@@ -68,6 +627,43 @@ bool build_plan_update(QueryPlan *plan, PlanNodeCreationContext *context) {
         return false;
     }
 
+    // Validate bound UPDATE metadata
+    const BoundUpdateValues *update = &context->bound_output->data.update;
+
+    if (!update || !update->table || !update->values || update->num_values == 0) {
+        return false;
+    }
+
+    // Check for potential WHERE expression
+    WhereNode *where = context->root->node_contents.update.where;
+
+    if (where && !where->expression) {
+        return false;
+    }
+
+    ExpressionNode *predicate = where ? where->expression : NULL;
+
+    // An UPDATE node is the plan's root 
+    PlanNode *update_node = plan_node_create(PLAN_UPDATE, context);
+
+    if (!update_node) {
+        return false;
+    }
+
+    if (!query_plan_set_root(plan, update_node)) {
+        plan_node_free(update_node);
+        return false;
+    }
+
+    // Build the FILTER and appropriate scan subtree
+    if (!build_plan_scan(plan, update_node, update->table, predicate, context)) {
+        plan_node_free(plan->root);
+
+        plan->root = NULL;
+        plan->amount_plan_nodes = 0;
+        return false;
+    }
+
     return true;
 }
 
@@ -82,11 +678,42 @@ bool build_plan_delete(QueryPlan *plan, PlanNodeCreationContext *context) {
         return false;
     }
 
+    // Validate bound DELETE metadata
+    const BoundDeleteValues *delete = &context->bound_output->data.delete;
+
+    if (!delete || !delete->table ||
+        (delete->where && !delete->where->expression)) {
+        return false;
+    }
+
+    ExpressionNode *predicate = delete->where ? delete->where->expression : NULL;
+
+    // A DELETE node is the plan's root 
+    PlanNode *delete_node = plan_node_create(PLAN_DELETE, context);
+
+    if (!delete_node) {
+        return false;
+    }
+
+    if (!query_plan_set_root(plan, delete_node)) {
+        plan_node_free(delete_node);
+        return false;
+    }
+
+    // Build the FILTER and appropriate scan subtree
+    if (!build_plan_scan(plan, delete_node, delete->table, predicate, context)) {
+        plan_node_free(plan->root);
+
+        plan->root = NULL;
+        plan->amount_plan_nodes = 0;
+
+        return false;
+    }
 
     return true;
 }
 
-bool build_ddl_plan(QueryPlan *plan, PlanNodeCreationContext *context) {
+bool build_plan_ddl(QueryPlan *plan, PlanNodeCreationContext *context) {
     if (!plan || plan->root || plan->amount_plan_nodes != 0) {
         return false;
     }
@@ -156,6 +783,167 @@ bool build_ddl_plan(QueryPlan *plan, PlanNodeCreationContext *context) {
     }
 
     return true;
+}
+
+bool build_plan_scan(QueryPlan *plan, PlanNode *parent, Table *table, ExpressionNode *predicate,
+    PlanNodeCreationContext *context) {
+    if (!plan || !plan->root || !parent || !table || !context) {
+        return false;
+    }
+
+    if (!plan_node_belongs_in_plan(plan->root, parent) || parent->left) {
+        return false;
+    }
+
+    PlanNode *scan_parent = parent;
+
+    // WHERE predicate exists -> Create and attach the FILTER node
+    if (predicate) {
+        PlanNodeCreationContext filter_context = *context;
+
+        filter_context.operation.filter.predicate = predicate;
+        filter_context.operation.filter.columns = NULL;
+        filter_context.operation.filter.num_columns = 0;
+
+        PlanNode *filter = plan_node_create(PLAN_FILTER, &filter_context);
+
+        if (!filter) {
+            return false;
+        }
+
+        if (!plan_node_attach_left(plan, parent, filter)) {
+            plan_node_free(filter);
+            return false;
+        }
+
+        // The scan will become the FILTER's child
+        scan_parent = filter;
+    }
+
+    // Choose the best scan access plan (Sequential / Index)
+    PlanNode *scan = choose_access_path(table, predicate, context);
+
+    if (!scan) {
+        return false;
+    }
+
+    if (!plan_node_attach_left(plan, scan_parent, scan)) {
+        plan_node_free(scan);
+        return false;
+    }
+
+    return true;
+}
+
+/* ---------- QueryPlan Creation utilities ---------- */
+
+// Finds an index compatible with an ordered set of columns
+Index *find_index_for_columns(const Table *table, const uint32_t *column_ids, uint32_t num_columns,
+    bool *is_exact) {
+    if (!table || !table->table_schema || !table->is_materialized || 
+        !table->primary_index || 
+        (table->total_secondary_indexes > 0 && !table->secondary_indexes)) {
+        return NULL;
+    }
+
+    if (!column_ids || num_columns == 0) {
+        return NULL;
+    }
+
+    // Check all indexes for exact key match
+    if (index_key_matches_key(table->primary_index, column_ids, num_columns)) {
+        return table->primary_index;
+    }
+
+    for (uint32_t i = 0; i < table->total_secondary_indexes; i++) {
+        Index *index = table->secondary_indexes[i];
+
+        if (!index) {
+            return NULL;
+        }
+
+        if (index_key_matches_key(table->secondary_indexes[i], column_ids, num_columns)) {
+            return table->secondary_indexes[i];
+        }
+    }
+
+    // Check all indexes for prefix key match
+    if (index_key_matches_prefix(table->primary_index, column_ids, num_columns)) {
+        return table->primary_index;
+    }
+
+    for (uint32_t i = 0; i < table->total_secondary_indexes; i++) {
+        Index *index = table->secondary_indexes[i];
+
+        if (!index) {
+            return NULL;
+        }
+
+        if (index_key_matches_prefix(table->secondary_indexes[i], column_ids, num_columns)) {
+            return table->secondary_indexes[i];
+        }
+    }
+
+    return NULL;
+}
+
+// Analyzes an expression and constructs an access-path PlanNode
+PlanNode *choose_access_path(Table *table, ExpressionNode *predicate, PlanNodeCreationContext *context) {
+    if (!table || !context) {
+        return NULL;
+    }
+
+    PlanNodeCreationContext scan_context = *context;
+
+    // No WHERE predicate -> Perform a sequential scan
+    if (!predicate) {
+        scan_context.operation.seq_scan.relation_index = 0;
+
+        return plan_node_create(PLAN_SEQ_SCAN, &scan_context);
+    }
+
+    IndexPredicateCollection collection = {0};
+    IndexScanSelection selection = {0};
+
+    // Collect all indexable predicates from the WHERE expression
+    if (!collect_indexable_predicates(table, predicate, &collection)) {
+
+        index_predicate_collection_free(&collection);
+        return NULL;
+    }
+
+    // Identify the preferred index for scanning
+    IndexSelectionStatus status = select_matching_index(table, &collection, &selection);
+
+    // The selection owns independent term metadata
+    index_predicate_collection_free(&collection);
+
+    PlanNode *scan_node = NULL;
+
+    switch (status) {
+        case INDEX_SELECTION_FOUND:
+            scan_context.operation.index_scan.relation_index = 0;
+            scan_context.operation.index_scan.selection = &selection;
+
+            scan_node = plan_node_create(PLAN_INDEX_SCAN, &scan_context);
+            break;
+
+        case INDEX_SELECTION_NO_INDEX:
+        case INDEX_SELECTION_EMPTY:
+            scan_context.operation.seq_scan.relation_index = 0;
+
+            scan_node = plan_node_create(PLAN_SEQ_SCAN, &scan_context);
+            break;
+
+        case INDEX_SELECTION_ERROR:
+        default:
+            break;
+    }
+
+    // The scan node now owns its independent metadata copy
+    index_scan_selection_free(&selection);
+
+    return scan_node;
 }
 
 
@@ -285,28 +1073,46 @@ PlanNode *plan_node_create(PlanNodeType type, const PlanNodeCreationContext *con
         }
 
         case PLAN_INDEX_SCAN: {
-            if (context->bound_output->type != BOUND_STATEMENT_SELECT) {
-                success = false;
-                break;
-            }
-
-            const BoundProjection *projection = &context->bound_output->data.projection;
+            Table *table = NULL;
 
             uint32_t relation_index = context->operation.index_scan.relation_index;
 
-            if (!projection->relations || relation_index >= projection->num_relations) {
-                success = false;
-                break;
-            }
+            switch (context->bound_output->type) {
+                case BOUND_STATEMENT_SELECT: {
+                    const BoundProjection *projection = &context->bound_output->data.projection;
 
-            Table *table = projection->relations[relation_index].table;
+                    if (!projection->relations || relation_index >= projection->num_relations) {
+                        break;
+                    }
+
+                    table = projection->relations[relation_index].table;
+                    break;
+                }
+
+                case BOUND_STATEMENT_UPDATE:
+                    if (relation_index != 0) {
+                        break;
+                    }
+
+                    table = context->bound_output->data.update.table;
+                    break;
+
+                case BOUND_STATEMENT_DELETE:
+                    if (relation_index != 0) {
+                        break;
+                    }
+
+                    table = context->bound_output->data.delete.table;
+                    break;
+
+                default:
+                    break;
+            }
 
             success = plan_node_init_index_scan(
                 node,
                 table,
-                context->operation.index_scan.index,
-                context->operation.index_scan.key_values,
-                context->operation.index_scan.num_key_values,
+                context->operation.index_scan.selection,
                 relation_index
             );
             break;
@@ -699,52 +1505,147 @@ bool plan_node_init_seq_scan(PlanNode *node, Table *table, uint32_t relation_ind
     return true;
 }
 
-bool plan_node_init_index_scan(PlanNode *node, Table *table, Index *index,
-    ExpressionNode *const *key_values, uint32_t num_key_values, uint32_t relation_index) {
+bool plan_node_init_index_scan(PlanNode *node, Table *table, const IndexScanSelection *selection,
+    uint32_t relation_index) {
     if (!node || node->type != PLAN_INDEX_SCAN ||
-        !table || !index || !key_values ||
-        num_key_values == 0) {
+        !table || !selection || !selection->index) {
         return false;
     }
 
-    if (!index->key ||
-        !index->key->column_index_array ||
-        index->key->num_columns == 0 ||
-        num_key_values > index->key->num_columns) {
+    Index *index = selection->index;
+
+    // Validate index metadata
+    if (!index->key || !index->key->column_index_array || index->key->num_columns == 0) {
         return false;
     }
 
+    // Ensure the selected index belongs to the table
     if (table_find_index(table, index->name) != index) {
         return false;
     }
 
-    if ((size_t)num_key_values > SIZE_MAX / sizeof(ExpressionNode *)) {
+    uint32_t num_equality_terms = selection->num_equality_terms;
+
+    // Validate equality-prefix metadata
+    if (num_equality_terms > index->key->num_columns ||
+        (num_equality_terms > 0 && !selection->equality_terms)) {
         return false;
     }
 
-    for (uint32_t i = 0; i < num_key_values; i++) {
-        if (!key_values[i]) {
+    // An index scan must contain at least one usable equality or range condition
+    if (num_equality_terms == 0 && !selection->has_range) {
+        return false;
+    }
+
+    // Validate each equality term
+    for (uint32_t i = 0; i < num_equality_terms; i++) {
+        const IndexPredicateTerm *term = &selection->equality_terms[i];
+
+        // Terms must follow index-key order.
+        if (term->column_index != index->key->column_index_array[i]) {
+            return false;
+        }
+
+        switch (term->type) {
+            case INDEX_PRED_EQ:
+                if (!is_non_null_literal(term->value)) {
+                    return false;
+                }
+                break;
+
+            case INDEX_PRED_IS_NULL:
+                if (term->value != NULL) {
+                    return false;
+                }
+                break;
+
+            default:
+                return false;
+        }
+    }
+
+    // Validate range metadata
+    if (selection->has_range) {
+        // The range must follow the equality prefix
+        if (num_equality_terms >= index->key->num_columns) {
+            return false;
+        }
+
+        uint32_t expected_range_column = index->key->column_index_array[num_equality_terms];
+
+        if (selection->range_column_index != expected_range_column) {
+            return false;
+        }
+
+        // At least one range condition must exist
+        if (!selection->has_lower_bound && !selection->has_upper_bound && !selection->is_not_null_range) {
+            return false;
+        }
+
+        // Validate lower boundary
+        if (selection->has_lower_bound) {
+            const IndexPredicateTerm *lower = &selection->lower_bound;
+
+            if (lower->column_index != expected_range_column ||
+                (lower->type != INDEX_PRED_GT && lower->type != INDEX_PRED_GTE) ||
+                !is_non_null_literal(lower->value)) {
+                return false;
+            }
+        }
+
+        // Validate upper boundary
+        if (selection->has_upper_bound) {
+            const IndexPredicateTerm *upper = &selection->upper_bound;
+
+            if (upper->column_index != expected_range_column ||
+                (upper->type != INDEX_PRED_LT && upper->type != INDEX_PRED_LTE) ||
+                !is_non_null_literal(upper->value)) {
+                return false;
+            }
+        }
+    }
+    else {
+        // Range-specific fields must not be active
+        if (selection->has_lower_bound || selection->has_upper_bound || selection->is_not_null_range) {
             return false;
         }
     }
 
-    node->operation.plan_index_scan.key_values = 
-        (ExpressionNode **) malloc((size_t)num_key_values * sizeof(ExpressionNode *));
+    // Validate exact-key indicator
+    bool expected_exact = !selection->has_range && num_equality_terms == index->key->num_columns;
 
-    if (!node->operation.plan_index_scan.key_values) {
+    if (selection->is_exact != expected_exact) {
         return false;
     }
 
-    memcpy(
-        node->operation.plan_index_scan.key_values,
-        key_values,
-        (size_t)num_key_values * sizeof(ExpressionNode *)
-    );
+    // Create an independent copy of the metadata
+    IndexScanSelection copied_selection = *selection;
 
+    copied_selection.equality_terms = NULL;
+
+    if (num_equality_terms > 0) {
+        if ((size_t)num_equality_terms > SIZE_MAX / sizeof(IndexPredicateTerm)) {
+            return false;
+        }
+
+        copied_selection.equality_terms = 
+            (IndexPredicateTerm *) malloc((size_t)num_equality_terms * sizeof(IndexPredicateTerm));
+
+        if (!copied_selection.equality_terms) {
+            return false;
+        }
+
+        memcpy(
+            copied_selection.equality_terms,
+            selection->equality_terms,
+            (size_t)num_equality_terms * sizeof(IndexPredicateTerm)
+        );
+    }
+
+    // Initialize the actual plan node
     node->operation.plan_index_scan.table = table;
-    node->operation.plan_index_scan.index = index;
-    node->operation.plan_index_scan.num_key_values = num_key_values;
     node->operation.plan_index_scan.relation_index = relation_index;
+    node->operation.plan_index_scan.selection = copied_selection;
 
     return true;
 }
@@ -1180,7 +2081,7 @@ void plan_node_free(PlanNode *node) {
             break;
         
         case PLAN_INDEX_SCAN:
-            free(node->operation.plan_index_scan.key_values);
+            index_scan_selection_free(&node->operation.plan_index_scan.selection);
             break;
         
         case PLAN_FILTER:

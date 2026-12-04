@@ -76,7 +76,7 @@ QueryPlan *query_plan_build(ASTNode *root, BoundStatement *bound_output) {
         case AST_TRUNCATE_TABLE:
         case AST_CREATE_INDEX:
         case AST_DROP_INDEX:
-            success = build_ddl_plan(plan, &context);
+            success = build_plan_ddl(plan, &context);
             break;
 
         default:
