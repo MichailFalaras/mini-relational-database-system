@@ -585,7 +585,7 @@ bool build_plan_select(QueryPlan *plan, PlanNodeCreationContext *context) {
         return false;
     }
 
-
+    // TODO Implementation
 
 
     return true;
