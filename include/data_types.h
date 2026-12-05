@@ -7,6 +7,16 @@
 #define DATA_TYPE_TEXT_SIZE 512
 // TODO: BLOB list of pages in disk, probably something similar for jsonb
 
+/* Added VALUE_COMPARE_UNKNOWN since comparison 
+ * with NULL operands in SQL returns UKNOWN. */
+typedef enum value_compare_status {
+    VALUE_COMPARE_SUCCESS,
+    VALUE_COMPARE_UNKNOWN,
+    VALUE_COMPARE_INVALID_ARGUMENTS,
+    VALUE_COMPARE_TYPE_ERROR,
+    VALUE_COMPARE_ERROR
+} ValueCompareStatus;
+
 /* All possible data types used in this database. */
 typedef enum data_types {
     INTEGER = 0,
@@ -110,7 +120,7 @@ Value *value_copy(const Value *value);
 bool value_assign(Value *dest, const Value *src);
 
 /* Compare two Value structs */
-bool value_compare(const Value *left, const Value *right, int *result);
+ValueCompareStatus value_compare(const Value *left, const Value *right, int *result);
 
 /* Check if 2 Data Types are compatible */
 bool value_types_compatible(DataType left, DataType right);

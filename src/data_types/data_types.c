@@ -345,22 +345,21 @@ bool value_assign(Value *dest, const Value *src) {
 
 
 /* Compare two Value structs */
-bool value_compare(const Value *left, const Value *right, int *result) {
+ValueCompareStatus value_compare(const Value *left, const Value *right, int *result) {
     if (!left || !right || !result) {
         printf("value_compare: Input parameters contain NULL.\n");
-        return false;
+        return VALUE_COMPARE_INVALID_ARGUMENTS;
     }
 
-    // Comparison with NULL is not possible.
-    // Return false since we can't return UNKNOWN.
-    if (left->null_val || right->null_val) {
-        return false;
-    }
-
-    // Check compatibility of data types
+    // Check compatibility of data types, then flag NULL values
     if (!value_types_compatible(left->type, right->type)) {
         printf("value_compare: Data types are not compatible.\n");
-        return false;
+        return VALUE_COMPARE_TYPE_ERROR;
+    }
+
+    /* Comparison with NULL operands now returns UNKNOWN just like SQL. */
+    if (left->null_val || right->null_val) {
+        return VALUE_COMPARE_UNKNOWN;
     }
 
     // Creating copies that can actually me modified if data type conversion is required
@@ -371,7 +370,7 @@ bool value_compare(const Value *left, const Value *right, int *result) {
         printf("value_compare: Value copies where not created correctly.\n");
         value_free(left_val);
         value_free(right_val);
-        return false;
+        return VALUE_COMPARE_ERROR;
     }
 
     // Convert one data type to another if not the same, but compatible
@@ -387,7 +386,7 @@ bool value_compare(const Value *left, const Value *right, int *result) {
                 printf("value_compare: Data type conversions couldn't be carried out.\n");
                 value_free(left_val);
                 value_free(right_val);
-                return false;
+                return VALUE_COMPARE_ERROR;
             }
         }
     }
@@ -455,12 +454,12 @@ bool value_compare(const Value *left, const Value *right, int *result) {
             printf("value_compare: Unsupported data types.\n");
             value_free(left_val);
             value_free(right_val);
-            return false;
+            return VALUE_COMPARE_ERROR;
     }
 
     value_free(left_val);
     value_free(right_val);
-    return is_success;
+    return is_success ? VALUE_COMPARE_SUCCESS : VALUE_COMPARE_ERROR;
 }
 
 
