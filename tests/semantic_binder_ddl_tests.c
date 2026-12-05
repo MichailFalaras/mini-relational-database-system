@@ -351,6 +351,7 @@ int test_bind_create_table_basic() {
 
     Parser *parser = NULL;
     ASTNode *root = NULL;
+    BoundStatement generic_bound = {0};
 
     TestToken tokens[] = {
         {"CREATE TABLE", KEYWORD}, {"projects", IDENTIFIER}, {"(", PUNCTUATION},
@@ -369,7 +370,8 @@ int test_bind_create_table_basic() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_CREATE_TABLE);
 
-    ASSERT(bind_create_table(root, &binder.context));
+    ASSERT(bind_statement(root, &binder.db, &generic_bound));
+    ASSERT(generic_bound.type == BOUND_STATEMENT_CREATE_TABLE);
 
     // CREATE TABLE binding must not create the runtime table. That belongs to execution
     ASSERT(binder.db.table_count == 3);
@@ -2667,6 +2669,7 @@ int test_bind_alter_table_add_column_basic() {
 
     // Initialize the bound ALTER TABLE output
     BoundAlterTable bound_alter = {0};
+    BoundStatement generic_bound = {0};
 
     TestToken tokens[] = {
         {"ALTER TABLE", KEYWORD}, {"employees", IDENTIFIER},
@@ -2683,7 +2686,9 @@ int test_bind_alter_table_add_column_basic() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_ALTER_TABLE);
 
-    ASSERT(bind_alter_table(root, &binder.context, &bound_alter));
+    ASSERT(bind_statement(root, &binder.db, &generic_bound));
+    ASSERT(generic_bound.type == BOUND_STATEMENT_ALTER_TABLE);
+    bound_alter = generic_bound.data.alter_table;
 
     // Verify the bound output
     ASSERT(bound_alter.table == &binder.tables[0]);
@@ -2715,9 +2720,8 @@ int test_bind_alter_table_add_column_basic() {
 
     // Verify binding context
     ASSERT(binder.context.db == &binder.db);
-    ASSERT(binder.context.relations != NULL);
-    ASSERT(binder.context.num_relations == 1);
-    ASSERT(binder.context.relations[0].table == &binder.tables[0]);
+    ASSERT(binder.context.relations == NULL);
+    ASSERT(binder.context.num_relations == 0);
     ASSERT(binder.context.aggregate_depth == 0);
     ASSERT(binder.context.current_clause == BIND_CLAUSE_SELECT);
 
@@ -11043,6 +11047,7 @@ int test_bind_drop_table_basic() {
     Parser *parser = NULL;
     ASTNode *root = NULL;
     BoundDropTable bound_drop = {0};
+    BoundStatement generic_bound = {0};
 
     TestToken tokens[] = {
         {"DROP TABLE", KEYWORD}, {"employees", IDENTIFIER}, {";", PUNCTUATION}
@@ -11057,7 +11062,9 @@ int test_bind_drop_table_basic() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_DROP_TABLE);
 
-    ASSERT(bind_drop_table(root, &binder.context, &bound_drop));
+    ASSERT(bind_statement(root, &binder.db, &generic_bound));
+    ASSERT(generic_bound.type == BOUND_STATEMENT_DROP_TABLE);
+    bound_drop = generic_bound.data.drop_table;
     ASSERT(bound_drop.table == &binder.tables[0]);
     ASSERT(bound_drop.drop_table == &root->node_contents.drop_table);
 
@@ -11488,6 +11495,7 @@ int test_bind_truncate_table_basic() {
     Parser *parser = NULL;
     ASTNode *root = NULL;
     BoundTruncateTable bound_truncate = {0};
+    BoundStatement generic_bound = {0};
 
     TestToken tokens[] = {
         {"TRUNCATE TABLE", KEYWORD}, {"employees", IDENTIFIER}, {";", PUNCTUATION}
@@ -11502,7 +11510,9 @@ int test_bind_truncate_table_basic() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_TRUNCATE_TABLE);
 
-    ASSERT(bind_truncate_table(root, &binder.context, &bound_truncate));
+    ASSERT(bind_statement(root, &binder.db, &generic_bound));
+    ASSERT(generic_bound.type == BOUND_STATEMENT_TRUNCATE_TABLE);
+    bound_truncate = generic_bound.data.truncate_table;
     ASSERT(bound_truncate.table == &binder.tables[0]);
     ASSERT(bound_truncate.truncate_table == &root->node_contents.truncate_table);
 
@@ -11939,6 +11949,7 @@ int test_bind_create_index_basic() {
     Parser *parser = NULL;
     ASTNode *root = NULL;
     BoundCreateIndex bound_index = {0};
+    BoundStatement generic_bound = {0};
     Index *other_secondary[MAX_INDEXES] = {0};
 
     TestToken tokens[] = {
@@ -11964,7 +11975,9 @@ int test_bind_create_index_basic() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_CREATE_INDEX);
     
-    ASSERT(bind_create_index(root, &binder.context, &bound_index));
+    ASSERT(bind_statement(root, &binder.db, &generic_bound));
+    ASSERT(generic_bound.type == BOUND_STATEMENT_CREATE_INDEX);
+    bound_index = generic_bound.data.create_index;
     
     ASSERT(bound_index.table == &binder.tables[0]);
     ASSERT(bound_index.create_index == &root->node_contents.create_index);
@@ -12884,6 +12897,7 @@ int test_bind_drop_index_basic() {
     Parser *parser = NULL;
     ASTNode *root = NULL;
     BoundDropIndex bound_index = {0};
+    BoundStatement generic_bound = {0};
 
     TestToken tokens[] = {
         {"DROP INDEX", KEYWORD}, {"idx_employees_name", IDENTIFIER}, {";", PUNCTUATION}
@@ -12898,7 +12912,9 @@ int test_bind_drop_index_basic() {
     ASSERT(root != NULL);
     ASSERT(root->type == AST_DROP_INDEX);
 
-    ASSERT(bind_drop_index(root, &binder.context, &bound_index));
+    ASSERT(bind_statement(root, &binder.db, &generic_bound));
+    ASSERT(generic_bound.type == BOUND_STATEMENT_DROP_INDEX);
+    bound_index = generic_bound.data.drop_index;
     
     ASSERT(bound_index.table == &binder.tables[0]);
     ASSERT(bound_index.index == &binder.employee_name_index);

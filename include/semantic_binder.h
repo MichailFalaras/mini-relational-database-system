@@ -79,10 +79,18 @@ typedef struct bound_projection_column {
     BoundExpressionType result_type;
 } BoundProjectionColumn;
 
-// Metadata for the complete SELECT projection
+// Resolved SELECT relation, preserved for query planning
+typedef struct bound_relation {
+    Table *table;      // Non-owning database pointer
+    char alias[64];    // Copied from BindingRelation
+} BoundRelation;
+
+// Metadata for the complete SELECT query
 typedef struct bound_projection {
-    BoundProjectionColumn *columns;
+    BoundProjectionColumn *columns; // Owning
     uint32_t num_columns;
+    BoundRelation *relations;       // Owning array
+    uint32_t num_relations;
 } BoundProjection;
 
 
