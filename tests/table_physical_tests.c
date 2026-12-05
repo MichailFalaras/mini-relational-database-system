@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "../include/table.h"
 #include "../src/table/table_utils.h"
 #include "../include/schema.h"
@@ -22,6 +23,8 @@
 
 #define ASSERT(condition) do { \
     if (!(condition)) { \
+        fprintf(stderr, "Assertion failed in %s (%s:%d): %s\n", \
+                __func__, __FILE__, __LINE__, #condition); \
         goto cleanup; \
     } \
 } while (0)
@@ -401,6 +404,12 @@ static void destroy_test_database_metadata(Database *db) {
         return;
     }
 
+    // Catalog metadata is owned by this test fixture; the pager is separate.
+    if (db->catalog) {
+        catalog_free(db->catalog);
+        db->catalog = NULL;
+    }
+
     // Individual tables are separately freed by the tests
     free(db->tables);
     db->tables = NULL;
@@ -571,6 +580,32 @@ static bool insert_table_catalog_records(Catalog *catalog, Table *table) {
     table_record.object.table = table;
 
     return insert_catalog_record(catalog, &table_record);
+}
+
+/* Initialize a catalog-backed context for physical row mutations. */
+static bool init_test_mutation_context(Database *db, Pager *pager, Table *table,
+    EvaluationContext *context) {
+    if (!db || !pager || !table || !context) {
+        return false;
+    }
+
+    memset(context, 0, sizeof(*context));
+    Table *tables[] = {table};
+
+    if (!init_test_database(db, pager, tables, 1)) {
+        return false;
+    }
+
+    uint32_t catalog_root = INVALID_ROOT_PAGE;
+    db->catalog = catalog_create(pager, &catalog_root);
+
+    if (!db->catalog || !insert_table_catalog_records(db->catalog, table)) {
+        destroy_test_database_metadata(db);
+        return false;
+    }
+
+    context->db = db;
+    return true;
 }
 
 /* ---------- table_create unit tests ---------- */
@@ -1709,7 +1744,7 @@ cleanup:
 }
 
 
-static int test_table_truncate_resets_row_count() {
+static int test_table_truncate_resets_statistics() {
     int result = 1;
 
     TestPager test_pager = {0};
@@ -1726,10 +1761,27 @@ static int test_table_truncate_resets_row_count() {
 
     table->row_count = 42;
 
-    // Testing only if the table count resets to 0
+    table->table_schema->columns[0]->non_null_rows = 42;
+    table->table_schema->columns[1]->non_null_rows = 35;
+    table->table_schema->columns[1]->null_rows = 7;
+    table->table_schema->columns[2]->non_null_rows = 30;
+    table->table_schema->columns[2]->null_rows = 12;
+
+    // Verify that all column statistics are consistent before truncation.
+    for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+        Column *column = table->table_schema->columns[i];
+        ASSERT((uint64_t) column->non_null_rows + column->null_rows == table->row_count);
+    }
+
+    // Verify that truncation resets all statistics.
     ASSERT(table_truncate(table, test_pager.pager));
 
     ASSERT(table->row_count == 0);
+
+    for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+        ASSERT(table->table_schema->columns[i]->null_rows == 0);
+        ASSERT(table->table_schema->columns[i]->non_null_rows == 0);
+    }
 
     result = 0;
 
@@ -1810,6 +1862,7 @@ cleanup:
         schema_free(input_schema);
     }
 
+    destroy_test_pager(&test_pager);
     return result;
 }
 
@@ -1822,6 +1875,8 @@ static int test_table_insert_entry_success() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
     Row *row = NULL;
 
     Value *id_key = NULL;
@@ -1843,6 +1898,8 @@ static int test_table_insert_entry_success() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(row != NULL);
 
@@ -1852,7 +1909,7 @@ static int test_table_insert_entry_success() {
             table,
             test_pager.pager,
             row,
-            NULL
+            &context
         ) == TABLE_MUTATION_SUCCESS
     );
 
@@ -1903,6 +1960,8 @@ static int test_table_insert_entry_success() {
 
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     if (id_key) { value_free(id_key); }
     if (email_key) { value_free(email_key); }
     if (row) { row_free(row); }
@@ -1931,6 +1990,8 @@ static int test_table_insert_entry_duplicate_primary_key() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
     Row *first_row = NULL;
     Row *duplicate_row = NULL;
 
@@ -1948,6 +2009,8 @@ static int test_table_insert_entry_duplicate_primary_key() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     first_row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(first_row != NULL);
 
@@ -1960,7 +2023,7 @@ static int test_table_insert_entry_duplicate_primary_key() {
             table,
             test_pager.pager,
             first_row,
-            NULL
+            &context
         ) == TABLE_MUTATION_SUCCESS
     );
 
@@ -1968,7 +2031,7 @@ static int test_table_insert_entry_duplicate_primary_key() {
         table,
         test_pager.pager,
         duplicate_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_DUPLICATE_KEY);
 
     // Verify statistics
@@ -2000,6 +2063,8 @@ static int test_table_insert_entry_duplicate_primary_key() {
 
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     if (id_key) { value_free(id_key); }
     if (first_row) { row_free(first_row); }
     if (duplicate_row) { row_free(duplicate_row); }
@@ -2030,6 +2095,8 @@ static int test_table_delete_entry_success() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
     Row *row = NULL;
 
     IndexRangeResult primary_result = {0};
@@ -2043,6 +2110,8 @@ static int test_table_delete_entry_success() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(row != NULL);
 
@@ -2051,7 +2120,7 @@ static int test_table_delete_entry_success() {
         table,
         test_pager.pager,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     ASSERT(table->row_count == 1);
@@ -2061,7 +2130,7 @@ static int test_table_delete_entry_success() {
         table,
         test_pager.pager,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     ASSERT(table->row_count == 0);
@@ -2094,6 +2163,8 @@ static int test_table_delete_entry_success() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     index_range_result_free(&primary_result);
     index_range_result_free(&secondary_result);
 
@@ -2120,6 +2191,8 @@ static int test_table_delete_entry_not_found() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
     
     Row *existing_row = NULL;
     Row *missing_row = NULL;
@@ -2138,6 +2211,8 @@ static int test_table_delete_entry_not_found() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     existing_row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(existing_row != NULL);
 
@@ -2149,7 +2224,7 @@ static int test_table_delete_entry_not_found() {
         table,
         test_pager.pager,
         existing_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     // Attempt to delete the missing row
@@ -2157,7 +2232,7 @@ static int test_table_delete_entry_not_found() {
         table,
         test_pager.pager,
         missing_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_NOT_FOUND);
 
     // Statistics remain unaffected after the deletion attempt
@@ -2187,6 +2262,8 @@ static int test_table_delete_entry_not_found() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     if (id_key) { value_free(id_key); }
     if (existing_row) { row_free(existing_row); }
     if (missing_row) { row_free(missing_row); }
@@ -2214,6 +2291,8 @@ static int test_table_update_entry_same_primary_key() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
 
     Row *old_row = NULL;
     Row *new_row = NULL;
@@ -2240,6 +2319,8 @@ static int test_table_update_entry_same_primary_key() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     old_row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(old_row != NULL);
 
@@ -2247,12 +2328,7 @@ static int test_table_update_entry_same_primary_key() {
     ASSERT(new_row != NULL);
 
     // Insert old row
-    ASSERT(table_insert_entry(
-        table,
-        test_pager.pager,
-        old_row,
-        NULL
-    ) == TABLE_MUTATION_SUCCESS);
+    ASSERT(table_insert_entry(table, test_pager.pager, old_row, &context) == TABLE_MUTATION_SUCCESS);
 
     // Update that row
     ASSERT(table_update_entry(
@@ -2260,7 +2336,7 @@ static int test_table_update_entry_same_primary_key() {
         test_pager.pager,
         old_row,
         new_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     // Updates never change row count
@@ -2327,6 +2403,8 @@ static int test_table_update_entry_same_primary_key() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     index_range_result_free(&old_secondary_result);
 
     if (id_key) { value_free(id_key); }
@@ -2357,6 +2435,8 @@ static int test_table_update_entry_changed_primary_key() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
 
     Row *old_row = NULL;
     Row *new_row = NULL;
@@ -2380,6 +2460,8 @@ static int test_table_update_entry_changed_primary_key() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     old_row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(old_row != NULL);
 
@@ -2387,21 +2469,10 @@ static int test_table_update_entry_changed_primary_key() {
     ASSERT(new_row != NULL);
     
     // Insert old row
-    ASSERT(table_insert_entry(
-        table,
-        test_pager.pager,
-        old_row,
-        NULL
-    ) == TABLE_MUTATION_SUCCESS);
+    ASSERT(table_insert_entry(table, test_pager.pager, old_row, &context) == TABLE_MUTATION_SUCCESS);
 
     // Update that row
-    ASSERT(table_update_entry(
-        table,
-        test_pager.pager,
-        old_row,
-        new_row,
-        NULL
-    ) == TABLE_MUTATION_SUCCESS);
+    ASSERT(table_update_entry(table, test_pager.pager, old_row, new_row, &context) == TABLE_MUTATION_SUCCESS);
 
     ASSERT(table->row_count == 1);
 
@@ -2444,6 +2515,8 @@ static int test_table_update_entry_changed_primary_key() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     index_range_result_free(&lookup_result);
 
     if (old_id_key) { value_free(old_id_key); }
@@ -2473,6 +2546,8 @@ static int test_table_update_entry_equal_row() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
     Row *row = NULL;
 
     TableRowResult scan_result = {0};
@@ -2485,6 +2560,8 @@ static int test_table_update_entry_equal_row() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(row != NULL);
 
@@ -2493,7 +2570,7 @@ static int test_table_update_entry_equal_row() {
         table,
         test_pager.pager,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     // Update old entry with the same row
@@ -2502,7 +2579,7 @@ static int test_table_update_entry_equal_row() {
         test_pager.pager,
         row,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     ASSERT(table->row_count == 1);
@@ -2513,6 +2590,8 @@ static int test_table_update_entry_equal_row() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     table_row_result_free(&scan_result);
 
     if (row) { row_free(row); }
@@ -2538,6 +2617,8 @@ static int test_table_update_duplicate_primary_key() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
 
     Row *old_row = NULL;
     Row *existing_row = NULL;
@@ -2553,6 +2634,8 @@ static int test_table_update_duplicate_primary_key() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     old_row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(old_row != NULL);
 
@@ -2566,14 +2649,14 @@ static int test_table_update_duplicate_primary_key() {
         table,
         test_pager.pager,
         old_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     ASSERT(table_insert_entry(
         table,
         test_pager.pager,
         existing_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     ASSERT(table_update_entry(
@@ -2581,7 +2664,7 @@ static int test_table_update_duplicate_primary_key() {
         test_pager.pager,
         old_row,
         new_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_DUPLICATE_KEY);
 
     // Primary duplicate detection happens before the old entry is removed, so both original rows remain.
@@ -2613,6 +2696,8 @@ static int test_table_update_duplicate_primary_key() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     table_row_result_free(&scan_result);
 
     if (old_row) { row_free(old_row); }
@@ -2641,6 +2726,8 @@ static int test_table_update_entry_not_found() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
 
     Row *existing_row = NULL;
     Row *old_row = NULL;
@@ -2656,6 +2743,8 @@ static int test_table_update_entry_not_found() {
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
 
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
+
     existing_row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(existing_row != NULL);
 
@@ -2670,7 +2759,7 @@ static int test_table_update_entry_not_found() {
         table,
         test_pager.pager,
         existing_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_SUCCESS);
 
     // Attempt to update an entry that doesn't exist in the table
@@ -2679,7 +2768,7 @@ static int test_table_update_entry_not_found() {
         test_pager.pager,
         old_row,
         new_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_NOT_FOUND);
 
     ASSERT(table->row_count == 1);
@@ -2691,6 +2780,8 @@ static int test_table_update_entry_not_found() {
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     table_row_result_free(&scan_result);
 
     if (existing_row) { row_free(existing_row); }
@@ -2721,6 +2812,8 @@ static int test_table_mutation_invalid_arguments() {
     TestPager test_pager = {0};
     Schema *test_schema = NULL;
     Table *table = NULL;
+    Database db = {0};
+    EvaluationContext context = {0};
 
     Row *row = NULL;
     Row *replacement = NULL;
@@ -2733,6 +2826,8 @@ static int test_table_mutation_invalid_arguments() {
 
     table = table_create("users", test_schema, test_pager.pager);
     ASSERT(table != NULL);
+
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
 
     row = create_test_user_row(1, "alice@example.com", 25);
     ASSERT(row != NULL);
@@ -2755,7 +2850,7 @@ static int test_table_mutation_invalid_arguments() {
         NULL,
         test_pager.pager,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_INVALID_ARGUMENTS);
 
     // NULL input pager
@@ -2763,7 +2858,7 @@ static int test_table_mutation_invalid_arguments() {
         table,
         NULL,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_INVALID_ARGUMENTS);
 
     // Invalid input Row structure
@@ -2771,7 +2866,7 @@ static int test_table_mutation_invalid_arguments() {
         table,
         test_pager.pager,
         short_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_INVALID_ARGUMENTS);
 
     // Invalid input Row structure    
@@ -2779,7 +2874,7 @@ static int test_table_mutation_invalid_arguments() {
         table,
         test_pager.pager,
         short_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_INVALID_ARGUMENTS);
 
     // Invalid input Row structure
@@ -2788,8 +2883,16 @@ static int test_table_mutation_invalid_arguments() {
         test_pager.pager,
         row,
         short_row,
-        NULL
+        &context
     ) == TABLE_MUTATION_INVALID_ARGUMENTS);
+
+    // Reject missing evaluation contexts independently of other arguments.
+    ASSERT(table_insert_entry(table, test_pager.pager, row, NULL) == TABLE_MUTATION_INVALID_ARGUMENTS);
+    ASSERT(table_delete_entry(table, test_pager.pager, row, NULL) == TABLE_MUTATION_INVALID_ARGUMENTS);
+    ASSERT(table_update_entry(table, test_pager.pager, row, replacement, NULL) == TABLE_MUTATION_INVALID_ARGUMENTS);
+
+    EvaluationContext invalid_context = {0};
+    ASSERT(table_insert_entry(table, test_pager.pager, row, &invalid_context) == TABLE_MUTATION_INVALID_ARGUMENTS);
 
     // Attempting to insert deleted row
     row->is_deleted = true;
@@ -2798,12 +2901,14 @@ static int test_table_mutation_invalid_arguments() {
         table,
         test_pager.pager,
         row,
-        NULL
+        &context
     ) == TABLE_MUTATION_INVALID_ARGUMENTS);
 
     result = 0;
 
 cleanup:
+    destroy_test_database_metadata(&db);
+
     if (row) { row_free(row); }
     if (replacement) { row_free(replacement); }
     if (short_row) { row_free(short_row); }
@@ -3243,7 +3348,7 @@ static int test_table_add_constraint_unique_duplicate_existing_rows() {
     Row *row2 = NULL;
 
     Database db = {0};
-    bool db_initialized = false;
+    EvaluationContext context = {0};
 
     uint32_t email_column[] = {1};
 
@@ -3256,17 +3361,7 @@ static int test_table_add_constraint_unique_duplicate_existing_rows() {
     table = table_create("users", schema, test_pager.pager);
     ASSERT(table != NULL);
 
-    Table *tables[] = {table};
-
-    ASSERT(init_test_database(&db, test_pager.pager, tables, 1));
-    db_initialized = true;
-
-    EvaluationContext context = {
-        .db = &db,
-        .relation_context = NULL,
-        .relations_count = 0,
-        .transaction = NULL
-    };
+    ASSERT(init_test_mutation_context(&db, test_pager.pager, table, &context));
 
     // Add rows to the table with duplicate emails
     row1 = create_test_user_row(1, "duplicate@email.com", 20);
@@ -3305,9 +3400,7 @@ cleanup:
     row_free(row1);
     row_free(row2);
 
-    if (db_initialized) {
-        destroy_test_database_metadata(&db);
-    }
+    destroy_test_database_metadata(&db);
 
     if (table) {
         if (table->is_materialized &&
@@ -3488,7 +3581,7 @@ cleanup:
     return result;
 }
 
-static int test_table_remove_constraint_primary_key_rejected() {
+static int test_table_remove_constraint_primary_key_preserves_index() {
     int result = 1;
 
     TestPager test_pager = {0};
@@ -3522,17 +3615,21 @@ static int test_table_remove_constraint_primary_key_rejected() {
         .transaction = NULL
     };
 
-    // Reject the attempted removal of the Primary Key
+    // Remove the logical PRIMARY KEY while preserving canonical storage.
     Index *original_primary = table->primary_index;
     uint32_t original_constraint_count = table->table_schema->num_constraints;
 
-    ASSERT(!table_remove_constraint(table, test_pager.pager, "pk_users", &context));
+    uint32_t original_root = original_primary->root_page_num;
+    uint32_t original_secondary_count = table->total_secondary_indexes;
 
-    // Validate that the primary key remained intact
+    ASSERT(table_remove_constraint(table, test_pager.pager, "pk_users", &context));
+
+    // Validate that the canonical index remains intact.
     ASSERT(table->primary_index == original_primary);
-    ASSERT(table->table_schema->num_constraints == original_constraint_count);
-
-    ASSERT(schema_find_constraint_index(table->table_schema, "pk_users") >= 0);
+    ASSERT(table->table_schema->num_constraints == original_constraint_count - 1);
+    ASSERT(schema_find_constraint_index(table->table_schema, "pk_users") < 0);
+    ASSERT(table->primary_index->root_page_num == original_root);
+    ASSERT(table->total_secondary_indexes == original_secondary_count);
 
     result = 0;
 
@@ -3884,7 +3981,7 @@ static int test_table_insert_entry_does_not_change_catalog_root() {
     ASSERT(table->secondary_indexes != NULL);
     ASSERT(table->secondary_indexes[0] != NULL);
 
-    init_test_database(&db, test_pager.pager, &table, 1);
+    ASSERT(init_test_database(&db, test_pager.pager, &table, 1));
 
     catalog = catalog_create(test_pager.pager, &catalog_root_page_num);
     ASSERT(catalog != NULL);
@@ -3987,7 +4084,7 @@ static int test_table_insert_entry_syncs_primary_catalog_root() {
     ASSERT(table->secondary_indexes != NULL);
     ASSERT(table->secondary_indexes[0] != NULL);
 
-    init_test_database(&db, test_pager.pager, &table, 1);
+    ASSERT(init_test_database(&db, test_pager.pager, &table, 1));
 
     catalog = catalog_create(test_pager.pager, &catalog_root_page_num);
     ASSERT(catalog != NULL);
@@ -4085,7 +4182,7 @@ static int test_table_insert_entry_syncs_secondary_catalog_root() {
     ASSERT(table->primary_index != NULL);
     ASSERT(table->total_secondary_indexes == 1);
 
-    init_test_database(&db, test_pager.pager, &table, 1);
+    ASSERT(init_test_database(&db, test_pager.pager, &table, 1));
 
     catalog = catalog_create(test_pager.pager, &catalog_root_page_num);
     ASSERT(catalog != NULL);
@@ -4381,7 +4478,7 @@ int main(int argc, char *argv[]) {
     generate_output(result, 9, "test_table_materialize_preserves_metadata");
     result = test_table_materialize_invalid_arguments();
     generate_output(result, 10, "test_table_materialize_invalid_arguments");
-
+    
     /* ---------- table_drop unit tests ---------- */
     result = test_table_drop_success();
     generate_output(result, 11, "test_table_drop_success");
@@ -4403,13 +4500,13 @@ int main(int argc, char *argv[]) {
     generate_output(result, 18, "test_table_truncate_success");
     result = test_table_truncate_preserves_indexes();
     generate_output(result, 19, "test_table_truncate_preserves_indexes");
-    result = test_table_truncate_resets_row_count();
-    generate_output(result, 20, "test_table_truncate_resets_row_count");
+    result = test_table_truncate_resets_statistics();
+    generate_output(result, 20, "test_table_truncate_resets_statistics");
 
     /* ---------- pager persistence integration test ---------- */
     result = test_table_persistence_after_reopen();
     generate_output(result, 21, "test_table_persistence_after_reopen");
-
+    
     /* ---------- table_insert_entry unit tests ---------- */
     result = test_table_insert_entry_success();
     generate_output(result, 22, "test_table_insert_entry_success");
@@ -4421,7 +4518,7 @@ int main(int argc, char *argv[]) {
     generate_output(result, 24, "test_table_delete_entry_success");
     result = test_table_delete_entry_not_found();
     generate_output(result, 25, "test_table_delete_entry_not_found");
-
+    
     /* ---------- table_update_entry unit tests ---------- */
     result = test_table_update_entry_same_primary_key();
     generate_output(result, 26, "test_table_update_entry_same_primary_key");
@@ -4433,7 +4530,7 @@ int main(int argc, char *argv[]) {
     generate_output(result, 29, "test_table_update_duplicate_primary_key");
     result = test_table_update_entry_not_found();
     generate_output(result, 30, "test_table_update_entry_not_found");
-
+    
     /* ---------- table_mutation error cases ---------- */
     result = test_table_mutation_invalid_arguments();
     generate_output(result, 31, "test_table_mutation_invalid_arguments");
@@ -4457,8 +4554,8 @@ int main(int argc, char *argv[]) {
     /* ---------- table_remove_constraint unit tests ---------- */
     result = test_table_remove_constraint_unique_success();
     generate_output(result, 39, "test_table_remove_constraint_unique_success");
-    result = test_table_remove_constraint_primary_key_rejected();
-    generate_output(result, 40, "test_table_remove_constraint_primary_key_rejected");
+    result = test_table_remove_constraint_primary_key_preserves_index();
+    generate_output(result, 40, "test_table_remove_constraint_primary_key_preserves_index");
     result = test_table_remove_constraint_missing_constraint();
     generate_output(result, 41, "test_table_remove_constraint_missing_constraint");
     result = test_table_remove_constraint_unique_referenced_by_fk();
@@ -4477,5 +4574,6 @@ int main(int argc, char *argv[]) {
     generate_output(result, 47, "test_table_delete_entry_syncs_primary_catalog_root");
     result = test_table_insert_entry_propagates_catalog_sync_failure();
     generate_output(result, 48, "test_table_insert_entry_propagates_catalog_sync_failure");
+    
     return 0;
 }
