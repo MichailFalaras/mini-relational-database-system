@@ -753,7 +753,8 @@ bool table_drop_index(Table *table, const char *index_name, Pager *pager) {
  */
 bool table_truncate(Table *table, Pager *pager) {
     // Validate inputs
-    if (!table || !table->table_schema) {
+    if (!table || !table->table_schema ||
+        (table->table_schema->num_columns > 0 && !table->table_schema->columns)) {
         printf("table_truncate: Input Table is NULL.\n");
         return false;
     }
@@ -796,6 +797,18 @@ bool table_truncate(Table *table, Pager *pager) {
                     "is unavailable.\n", i);
             return false;
         }
+    }
+
+    // Reset all column null/non-null counts 
+    for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+        Column *column = table->table_schema->columns[i];
+
+        if (!column) {
+            return false;
+        }
+
+        column->null_rows = 0;
+        column->non_null_rows = 0;
     }
 
     table->row_count = 0;
