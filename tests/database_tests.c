@@ -415,11 +415,7 @@ static int test_metadata_reconstruction_and_metadata_page_update() {
 
             ASSERT(remaining_size == 0);
 
-            btree_cell_contents_free(
-                lookup_result.records[0].cell,
-                &db->catalog->spec
-            );
-            free(lookup_result.records);
+            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
 
             buffer_idx++;
         }
@@ -496,11 +492,7 @@ static int test_metadata_reconstruction_and_metadata_page_update() {
 
             ASSERT(remaining_size == 0);
 
-            btree_cell_contents_free(
-                lookup_result.records[0].cell,
-                &db->catalog->spec
-            );
-            free(lookup_result.records);
+            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
 
             buffer_idx++;
         }
@@ -731,11 +723,7 @@ static int test_metadata_reconstruction_and_metadata_page_update() {
 
             ASSERT(remaining_size == 0);
 
-            btree_cell_contents_free(
-                lookup_result.records[0].cell,
-                &db->catalog->spec
-            );
-            free(lookup_result.records);
+            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
 
             buffer_idx++;
         }
@@ -817,11 +805,7 @@ static int test_metadata_reconstruction_and_metadata_page_update() {
 
             ASSERT(remaining_size == 0);
 
-            btree_cell_contents_free(
-                lookup_result.records[0].cell,
-                &db->catalog->spec
-            );
-            free(lookup_result.records);
+            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
 
             buffer_idx++;
         }

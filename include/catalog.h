@@ -127,4 +127,7 @@ extern CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, Catalog
 /* Update record in System Catalog BTree. */
 extern CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *record_info, uint32_t new_root_page_num);
 
+/* Free all memory owned by a catalog lookup result. Does not free the result structure itself. */
+extern void catalog_lookup_result_free(CatalogLookupResult *result, const BTreeIndexSpec *spec);
+
 #endif

@@ -1515,7 +1515,7 @@ bool key_contains_null_val(Value **key, uint32_t num_keys) {
 
 /* BTreeCellContents deep-copy. */
 BTreeCellContents *btree_cell_contents_copy(const BTreeCellContents *original, BTreeIndexSpec *spec) {
-    if (original->type > BTREE_INTERNAL_NODE || !original->num_keys
+    if (!original || original->type > BTREE_INTERNAL_NODE || !original->num_keys
         || !original->keys || !original->key_size || !original->cell_size) {
         return NULL;
     } 
@@ -1550,6 +1550,7 @@ BTreeCellContents *btree_cell_contents_copy(const BTreeCellContents *original, B
                 copy->BTreePayload.catalog = catalog_payload_copy(original->BTreePayload.catalog);
                 if (!copy->BTreePayload.catalog) {
                     btree_cell_contents_free(copy, spec);
+                    free(copy);
                     return NULL;
                 }
 
@@ -1559,12 +1560,14 @@ BTreeCellContents *btree_cell_contents_copy(const BTreeCellContents *original, B
             copy->BTreePayload.row = row_copy(original->BTreePayload.row);
             if (!copy->BTreePayload.row) {
                 btree_cell_contents_free(copy, spec);
+                free(copy);
                 return NULL;
             }
             break;
         default:
             fprintf(stderr, "btree_cell_contents_copy: Cell Contents Node Type does not match.\n");
             btree_cell_contents_free(copy, spec);
+            free(copy);
             return NULL;
     }
 
@@ -2081,8 +2084,6 @@ bool btree_index_definition_fits(const Index *index, Schema *schema) {
     if (!btree_index_spec_init(index, schema, BTREE_ROW_PAYLOAD, &spec)) {
         return false;
     }
-
-    bool valid = true;
 
     uint64_t key_size = spec.key_size;
 

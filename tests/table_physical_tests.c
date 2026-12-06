@@ -483,7 +483,6 @@ static bool insert_catalog_record(Catalog *catalog, CatalogRecordInfo *record_in
 
 static bool get_catalog_record_payload(const Catalog *catalog, const char *table_name,
     CatalogEntryType type, const char *object_name, uint32_t root_page_num, CatalogPayload *payload) {
-
     if (!catalog || !table_name || !object_name || !payload) {
         return false;
     }
@@ -491,32 +490,35 @@ static bool get_catalog_record_payload(const Catalog *catalog, const char *table
     CatalogRecordInfo record_info = {0};
 
     strncpy(record_info.table_name, table_name, sizeof(record_info.table_name) - 1);
-    record_info.table_name[sizeof(record_info.table_name) - 1] = '\0';
-
     strncpy(record_info.object_name, object_name, sizeof(record_info.object_name) - 1);
-    record_info.object_name[sizeof(record_info.object_name) - 1] = '\0';
 
     record_info.type = type;
     record_info.root_page_num = root_page_num;
 
     CatalogLookupResult lookup_result = {0};
 
+    bool success = false;
+
     CatalogLookupStatus status = catalog_lookup_record(catalog, &record_info, &lookup_result);
 
-    if (status != CATALOG_LOOKUP_SUCCESS || !lookup_result.records || lookup_result.num_records == 0) {
-
-        return false;
+    if (status != CATALOG_LOOKUP_SUCCESS || !lookup_result.records || lookup_result.num_records != 1) {
+        goto cleanup;
     }
 
     BTreeCellContents *cell = lookup_result.records[0].cell;
 
     if (!cell || !cell->BTreePayload.catalog) {
-        return false;
+        goto cleanup;
     }
 
     *payload = *(cell->BTreePayload.catalog);
 
-    return true;
+    success = true;
+
+cleanup:
+    catalog_lookup_result_free(&lookup_result, &catalog->spec);
+
+    return success;
 }
 
 static bool insert_table_catalog_records(Catalog *catalog, Table *table) {
@@ -527,12 +529,14 @@ static bool insert_table_catalog_records(Catalog *catalog, Table *table) {
     // Primary index catalog record
     CatalogRecordInfo primary_record = {0};
 
-    strncpy(primary_record.table_name, table->name, sizeof(primary_record.table_name) - 1);
+    strncpy(primary_record.table_name, table->name,
+        sizeof(primary_record.table_name) - 1);
     primary_record.table_name[sizeof(primary_record.table_name) - 1] = '\0';
 
-    strncpy(primary_record.object_name, table->primary_index->name, sizeof(primary_record.object_name) - 1);
+    strncpy(primary_record.object_name, table->primary_index->name,
+        sizeof(primary_record.object_name) - 1);
     primary_record.object_name[sizeof(primary_record.object_name) - 1] = '\0';
-    
+
     primary_record.type = CATALOG_INDEX;
     primary_record.root_page_num = table->primary_index->root_page_num;
     primary_record.object.index = table->primary_index;
@@ -549,10 +553,12 @@ static bool insert_table_catalog_records(Catalog *catalog, Table *table) {
 
         CatalogRecordInfo secondary_record = {0};
 
-        strncpy(secondary_record.table_name, table->name, sizeof(secondary_record.table_name) - 1);
+        strncpy(secondary_record.table_name, table->name,
+            sizeof(secondary_record.table_name) - 1);
         secondary_record.table_name[sizeof(secondary_record.table_name) - 1] = '\0';
 
-        strncpy(secondary_record.object_name, table->secondary_indexes[i]->name, sizeof(secondary_record.object_name) - 1);
+        strncpy(secondary_record.object_name, table->secondary_indexes[i]->name,
+            sizeof(secondary_record.object_name) - 1);
         secondary_record.object_name[sizeof(secondary_record.object_name) - 1] = '\0';
 
         secondary_record.type = CATALOG_INDEX;
@@ -567,11 +573,11 @@ static bool insert_table_catalog_records(Catalog *catalog, Table *table) {
     // Table catalog record
     CatalogRecordInfo table_record = {0};
 
-    strncpy(table_record.table_name, table->name, sizeof(table_record.table_name) - 1);
+    strncpy(table_record.table_name, table->name,
+        sizeof(table_record.table_name) - 1);
     table_record.table_name[sizeof(table_record.table_name) - 1] = '\0';
 
-    strncpy(table_record.object_name, table->name, sizeof(table_record.object_name) - 1);
-    table_record.object_name[sizeof(table_record.object_name) - 1] = '\0';
+    // TABLE records have an empty object_name.
 
     table_record.type = CATALOG_TABLE;
     table_record.root_page_num = table->primary_index->root_page_num;
@@ -4030,7 +4036,7 @@ static int test_table_insert_entry_does_not_change_catalog_root() {
         catalog,
         table->name,
         CATALOG_TABLE,
-        table->name,
+        "",
         original_primary_root,
         &table_payload
     ));
@@ -4132,7 +4138,7 @@ static int test_table_insert_entry_syncs_primary_catalog_root() {
             catalog,
             table->name,
             CATALOG_TABLE,
-            table->name,
+            "",
             table->primary_index->root_page_num,
             &table_payload
         )
@@ -4325,7 +4331,7 @@ static int test_table_delete_entry_syncs_primary_catalog_root() {
         catalog,
         table->name,
         CATALOG_TABLE,
-        table->name,
+        "",
         table->primary_index->root_page_num,
         &table_payload
     ));

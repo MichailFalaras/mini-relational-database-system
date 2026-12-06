@@ -104,35 +104,29 @@ Database *database_open(const char *pathname) {
     }
 
     /* Reconstruct System Catalog if database file length bigger than PAGE_SIZE. */
+    /* Reconstruct System Catalog if database file
+    * length is bigger than PAGE_SIZE. */
     if (db->pager->file_length > PAGE_SIZE) {
         CatalogLookupResult lookup_result = {0};
+
         CatalogLookupStatus status = catalog_scan(db->catalog, &lookup_result);
+
         if (status != CATALOG_LOOKUP_SUCCESS) {
+            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
             database_free(db);
             return NULL;
         }
 
-        // Reconstruct all Database metadata from System Catalog B+Tree.
-        if (!reconstruct_system_catalog(db, &lookup_result)) {
-            for (uint32_t i = 0; i < lookup_result.num_records; i++) {
-                if (lookup_result.records[i].cell) {
-                    btree_cell_contents_free(lookup_result.records[i].cell, &db->catalog->spec);
-                }
-            }
-            free(lookup_result.records);
+        bool reconstructed = reconstruct_system_catalog(db, &lookup_result);
+
+        catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
+
+        if (!reconstructed) {
             database_free(db);
             return NULL;
         }
-
-
-        for (uint32_t i = 0; i < lookup_result.num_records; i++) {
-            if (lookup_result.records[i].cell) {
-                btree_cell_contents_free(lookup_result.records[i].cell, &db->catalog->spec);
-            }
-        }
-        free(lookup_result.records);
     }
-    
+
     return db;
 }
 

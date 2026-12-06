@@ -193,30 +193,6 @@ static bool allocate_mock_root_page(Pager *pager, uint32_t *page_num) {
     );
 }
 
-static void catalog_lookup_result_free(CatalogLookupResult *lookup_result, BTreeIndexSpec *spec) {
-    if (!lookup_result) {
-        return;
-    }
-
-    if (lookup_result->records) {
-        for (uint32_t i = 0;
-             i < lookup_result->num_records;
-             i++) {
-
-            if (lookup_result->records[i].cell) {
-                btree_cell_contents_free(
-                    lookup_result->records[i].cell,
-                    spec
-                );
-            }
-        }
-
-        free(lookup_result->records);
-        lookup_result->records = NULL;
-    }
-
-    lookup_result->num_records = 0;
-}
 
 /* Start index => to create mock table with name: "table<start>"
  * End index => how many tables to create while increasing the start index. */
@@ -382,7 +358,7 @@ static int test_invalid_catalog_creation() {
         Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
 
         ASSERT(catalog == NULL);
-        ASSERT(pager_close(pager));
+        ASSERT(!pager_close(pager));
     }
     
     /* ----- UNINITIALIZED ROOT PAGE NUM  ----- */

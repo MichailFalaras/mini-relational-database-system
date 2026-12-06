@@ -597,7 +597,7 @@ CatalogLookupStatus catalog_scan(const Catalog *catalog, CatalogLookupResult *lo
         return CATALOG_LOOKUP_INVALID_ARGUMENTS;
     }
     
-    if (!lookup_result) {
+    if (!lookup_result || lookup_result->records || lookup_result->num_records != 0) {
         return CATALOG_LOOKUP_INVALID_ARGUMENTS;
     }
     
@@ -745,7 +745,7 @@ CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, CatalogRecordI
         return CATALOG_LOOKUP_INVALID_ARGUMENTS;
     }
 
-    if (!lookup_result) {
+    if (!lookup_result || lookup_result->records || lookup_result->num_records != 0) {
         return CATALOG_LOOKUP_INVALID_ARGUMENTS;
     }
 
@@ -792,11 +792,13 @@ CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, CatalogRecordI
     lookup_result->num_records = 1;
     lookup_result->records = (CatalogRecord *) calloc(lookup_result->num_records, sizeof(CatalogRecord));
     if (!lookup_result->records) {
+        catalog_lookup_result_free(lookup_result, &catalog->spec);
         btree_search_entries_free(&search_entries, (BTreeIndexSpec *) &(catalog->spec));
         return CATALOG_LOOKUP_ERROR;
     }
     lookup_result->records[lookup_result->num_records-1].cell = btree_cell_contents_copy(&(search_entries.entries[0].cell), (BTreeIndexSpec *) &(catalog->spec));
     if (!lookup_result->records[lookup_result->num_records-1].cell) {
+        catalog_lookup_result_free(lookup_result, &catalog->spec);
         btree_search_entries_free(&search_entries, (BTreeIndexSpec *) &(catalog->spec));
         return CATALOG_LOOKUP_ERROR;
     }
@@ -832,22 +834,19 @@ CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *r
 
     CatalogLookupResult lookup_result = {0};
     CatalogLookupStatus lookup_status = catalog_lookup_record(catalog, record_info, &lookup_result);
+    
     if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-        if (lookup_result.records) {
-            if (lookup_result.records[0].cell) {
-                btree_cell_contents_free(lookup_result.records[0].cell, (BTreeIndexSpec *) &catalog->spec);
-            }
-            free(lookup_result.records);
-        }
-        
+        catalog_lookup_result_free(&lookup_result, &catalog->spec);
+
         return catalog_lookup_to_catalog_status(lookup_status);
     }
+
 
     // Copy cell since its going to be deleted with catalog_delete_record()
     BTreeCellContents *cell = btree_cell_contents_copy(lookup_result.records[0].cell, (BTreeIndexSpec *) &(catalog->spec));
     if (!cell) {
-        btree_cell_contents_free(lookup_result.records[0].cell, (BTreeIndexSpec *) &catalog->spec);
-        free(lookup_result.records);
+        catalog_lookup_result_free(&lookup_result, &catalog->spec);
+        free(cell);
         return CATALOG_ERROR;
     }
 
@@ -855,38 +854,72 @@ CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *r
 
     // Visit all metadata pages
     if (!visit_metadata_pages(catalog->btree->pager, cell->BTreePayload.catalog->metadata_page_num, &metadata_pages)) {
-        btree_cell_contents_free(lookup_result.records[0].cell, (BTreeIndexSpec *) &catalog->spec);
-        free(lookup_result.records);
+        catalog_lookup_result_free(&lookup_result, &catalog->spec);
         btree_cell_contents_free(cell, (BTreeIndexSpec *) &(catalog->spec));
+        free(cell);
         return CATALOG_ERROR;
     }
 
     // Copy all metadata pages since they are going to be released with catalog_delete_record
     if (!copy_metadata_pages(catalog->btree->pager, &metadata_pages, &(cell->BTreePayload.catalog->metadata_page_num))) {
-        btree_cell_contents_free(lookup_result.records[0].cell, (BTreeIndexSpec *) &catalog->spec);
-        free(lookup_result.records);
+        catalog_lookup_result_free(&lookup_result, &catalog->spec);
         btree_cell_contents_free(cell, (BTreeIndexSpec *) &(catalog->spec));
+        free(cell);
         return CATALOG_ERROR;
     }
     cell->BTreePayload.catalog->root_page_num = new_root_page_num; // Update root_page_num
 
     CatalogStatus status = catalog_delete_record(catalog, lookup_result.records[0].cell);
     if (status != CATALOG_SUCCESS) {
-        if (lookup_result.records[0].cell) { btree_cell_contents_free(lookup_result.records[0].cell, (BTreeIndexSpec *) &catalog->spec); }
+        if (lookup_result.records[0].cell) { 
+            catalog_lookup_result_free(&lookup_result, &catalog->spec); 
+        }
+
         free(lookup_result.records);
         btree_cell_contents_free(cell, (BTreeIndexSpec *) &(catalog->spec));
+        free(cell);
         return status;
     }
-    btree_cell_contents_free(lookup_result.records[0].cell, (BTreeIndexSpec *) &catalog->spec);
-    free(lookup_result.records);
 
+    catalog_lookup_result_free(&lookup_result, &catalog->spec);
 
     status = catalog_insert_record(catalog, cell);
     if (status != CATALOG_SUCCESS) {
         btree_cell_contents_free(cell, (BTreeIndexSpec *) &(catalog->spec));
+        free(cell);
         return status;
     }
 
     btree_cell_contents_free(cell, (BTreeIndexSpec *) &(catalog->spec));
+    free(cell);
     return CATALOG_SUCCESS;
+}
+
+void catalog_lookup_result_free(CatalogLookupResult *result, const BTreeIndexSpec *spec) {
+    if (!result || !spec) {
+        return;
+    }
+
+    if (result->records) {
+        for (uint32_t i = 0; i < result->num_records; i++) {
+            BTreeCellContents *cell = result->records[i].cell;
+
+            if (!cell) {
+                continue;
+            }
+
+            // Free owned keys and payload
+            btree_cell_contents_free(cell, spec);
+
+            // Free the heap allocated cell itself
+            free(cell);
+
+            result->records[i].cell = NULL;
+        }
+
+        free(result->records);
+    }
+
+    result->records = NULL;
+    result->num_records = 0;
 }
