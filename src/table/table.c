@@ -759,6 +759,13 @@ bool table_truncate(Table *table, Pager *pager) {
         return false;
     }
 
+    for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+        if (!table->table_schema->columns[i]) {
+            printf("table_truncate: Invalid schema column.\n");
+            return false;
+        }
+    }
+
     if (!table->secondary_indexes) {
         printf("table_truncate: Secondary Index array is NULL.\n");
         return false;
@@ -802,10 +809,6 @@ bool table_truncate(Table *table, Pager *pager) {
     // Reset all column null/non-null counts 
     for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
         Column *column = table->table_schema->columns[i];
-
-        if (!column) {
-            return false;
-        }
 
         column->null_rows = 0;
         column->non_null_rows = 0;

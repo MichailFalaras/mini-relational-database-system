@@ -23,8 +23,6 @@
 
 #define ASSERT(condition) do { \
     if (!(condition)) { \
-        fprintf(stderr, "Assertion failed in %s (%s:%d): %s\n", \
-                __func__, __FILE__, __LINE__, #condition); \
         goto cleanup; \
     } \
 } while (0)
