@@ -345,21 +345,21 @@ bool value_assign(Value *dest, const Value *src) {
 
 
 /* Compare two Value structs */
-ValueCompareStatus value_compare(const Value *left, const Value *right, int *result) {
+ValueStatus value_compare(const Value *left, const Value *right, int *result) {
     if (!left || !right || !result) {
         printf("value_compare: Input parameters contain NULL.\n");
-        return VALUE_COMPARE_INVALID_ARGUMENTS;
+        return VALUE_STATUS_INVALID_ARGUMENTS;
     }
 
     // Check compatibility of data types, then flag NULL values
     if (!value_types_compatible(left->type, right->type)) {
         printf("value_compare: Data types are not compatible.\n");
-        return VALUE_COMPARE_TYPE_ERROR;
+        return VALUE_STATUS_TYPE_ERROR;
     }
 
     /* Comparison with NULL operands now returns UNKNOWN just like SQL. */
     if (left->null_val || right->null_val) {
-        return VALUE_COMPARE_UNKNOWN;
+        return VALUE_STATUS_UNKNOWN;
     }
 
     // Creating copies that can actually me modified if data type conversion is required
@@ -370,7 +370,7 @@ ValueCompareStatus value_compare(const Value *left, const Value *right, int *res
         printf("value_compare: Value copies where not created correctly.\n");
         value_free(left_val);
         value_free(right_val);
-        return VALUE_COMPARE_ERROR;
+        return VALUE_STATUS_ERROR;
     }
 
     // Convert one data type to another if not the same, but compatible
@@ -386,7 +386,7 @@ ValueCompareStatus value_compare(const Value *left, const Value *right, int *res
                 printf("value_compare: Data type conversions couldn't be carried out.\n");
                 value_free(left_val);
                 value_free(right_val);
-                return VALUE_COMPARE_ERROR;
+                return VALUE_STATUS_ERROR;
             }
         }
     }
@@ -454,12 +454,12 @@ ValueCompareStatus value_compare(const Value *left, const Value *right, int *res
             printf("value_compare: Unsupported data types.\n");
             value_free(left_val);
             value_free(right_val);
-            return VALUE_COMPARE_ERROR;
+            return VALUE_STATUS_ERROR;
     }
 
     value_free(left_val);
     value_free(right_val);
-    return is_success ? VALUE_COMPARE_SUCCESS : VALUE_COMPARE_ERROR;
+    return is_success ? VALUE_STATUS_SUCCESS : VALUE_STATUS_ERROR;
 }
 
 

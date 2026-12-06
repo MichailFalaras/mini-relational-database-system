@@ -7,7 +7,7 @@
  * (NOTE: Support for OP_MODULO or OP_BITWISE_NOT wasn't even thought of
  * when the structure for basic execution engine operations were made.
  * Executing operations should be based on Value structs. There should
- * be more support added to src/data_types/* so that the Execution Engine
+ * be more support added to src/data_types/ so that the Execution Engine
  * can actually execute operations). */
 Value *execute_operation(Value *left_val, Value *right_val, OperatorType type) {
 

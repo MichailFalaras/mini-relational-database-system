@@ -4922,7 +4922,8 @@ bool grouped_expressions_equal(const ExpressionNode *left, const ExpressionNode 
 
             int comparison = 0;
 
-            if (!value_compare(left_literal->literal, right_literal->literal, &comparison)) {
+            /* UNKNOWN is already handled above in separate if statement. */
+            if (value_compare(left_literal->literal, right_literal->literal, &comparison) != VALUE_STATUS_SUCCESS) {
                 return false;
             }
 

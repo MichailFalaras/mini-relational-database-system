@@ -1252,7 +1252,10 @@ IndexMutationStatus index_update_entry(Index *index, Pager *pager, Schema *schem
     for (uint32_t i = 0; i < old_cell.num_keys; i++) {
         int comp = 0;
         
-        if (!value_compare(old_cell.keys[i], new_cell.keys[i], &comp)) {
+        /* Since we are comparing if 2 cells have the SAME index key, then NULL comparison
+         * shouldn't be flagged as an error. */
+        ValueStatus val_status = value_compare(old_cell.keys[i], new_cell.keys[i], &comp);
+        if (val_status != VALUE_STATUS_SUCCESS && val_status != VALUE_STATUS_UNKNOWN) {
             free(old_cell.keys);
             free(new_cell.keys);
             old_cell.keys = NULL;
