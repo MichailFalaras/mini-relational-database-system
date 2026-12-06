@@ -2886,7 +2886,7 @@ static int test_find_prefix_keys() {
             prefix_result.entries[i].cell.keys[0],
             prefix_key_vals[0],
             &result
-        ));
+        ) == VALUE_STATUS_SUCCESS);
         ASSERT(result == 0);
 
         if (i > 0) {
@@ -2947,7 +2947,7 @@ static int test_find_prefix_keys() {
             prefix_result.entries[i].cell.keys[0],
             prefix_key_vals[0],
             &result
-        ));
+        ) == VALUE_STATUS_SUCCESS);
         ASSERT(result == 0);
 
         result = 0;
@@ -2955,7 +2955,7 @@ static int test_find_prefix_keys() {
             prefix_result.entries[i].cell.keys[1],
             prefix_key_vals[1],
             &result
-        ));
+        ) == VALUE_STATUS_SUCCESS);
         ASSERT(result == 0);
 
         uint64_t expected_timestamp = 1700000000ULL + i;
@@ -2970,7 +2970,7 @@ static int test_find_prefix_keys() {
             prefix_result.entries[i].cell.keys[2],
             expected,
             &result
-        ));
+        ) == VALUE_STATUS_SUCCESS);
         ASSERT(result == 0);
 
         value_free(expected);
