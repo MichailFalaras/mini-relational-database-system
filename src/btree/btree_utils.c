@@ -335,7 +335,10 @@ BTreeStatus btree_compare(Value **left, Value **right, uint32_t num_vals, int *r
             *result = 1;
         } else if (right[i]->null_val) {
             *result = -1;
-        } else if (!value_compare(left[i], right[i], result)) {
+
+        /* UKNOWN is already being handled above, therefore reaching
+         * here and getting VALUE_STATUS_UNKNOWN is an error. */
+        } else if (value_compare(left[i], right[i], result) != VALUE_STATUS_SUCCESS) {
             return BTREE_ERROR;
         }
 

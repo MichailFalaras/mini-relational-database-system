@@ -328,7 +328,7 @@ ColumnBoundsStatus find_column_bounds(const IndexPredicateCollection *collection
 
                 int comparison;
 
-                if (!value_compare(old_value, new_value, &comparison)) {
+                if (value_compare(old_value, new_value, &comparison) != VALUE_STATUS_SUCCESS) {
                     return COLUMN_BOUNDS_ERROR;
                 }
 
@@ -353,7 +353,7 @@ ColumnBoundsStatus find_column_bounds(const IndexPredicateCollection *collection
 
                 int comparison;
 
-                if (!value_compare(old_value, new_value, &comparison)) {
+                if (value_compare(old_value, new_value, &comparison) != VALUE_STATUS_SUCCESS) {
                     return COLUMN_BOUNDS_ERROR;
                 }
 
@@ -377,7 +377,7 @@ ColumnBoundsStatus find_column_bounds(const IndexPredicateCollection *collection
 
         int comparison = 0;
 
-        if (!value_compare(lower, upper, &comparison)) {
+        if (value_compare(lower, upper, &comparison) != VALUE_STATUS_SUCCESS) {
             return COLUMN_BOUNDS_ERROR;
         }
 

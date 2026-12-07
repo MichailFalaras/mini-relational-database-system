@@ -7,6 +7,18 @@
 #define DATA_TYPE_TEXT_SIZE 512
 // TODO: BLOB list of pages in disk, probably something similar for jsonb
 
+/* Codebase-wide value_* return status.
+ *
+ * NOTE: This is what other value_* interface is going to use for operations
+ * like addition, multiplication, etc. */
+typedef enum value_status {
+    VALUE_STATUS_SUCCESS,
+    VALUE_STATUS_UNKNOWN,
+    VALUE_STATUS_INVALID_ARGUMENTS,
+    VALUE_STATUS_TYPE_ERROR,
+    VALUE_STATUS_ERROR
+} ValueStatus;
+
 /* All possible data types used in this database. */
 typedef enum data_types {
     INTEGER = 0,
@@ -110,7 +122,7 @@ Value *value_copy(const Value *value);
 bool value_assign(Value *dest, const Value *src);
 
 /* Compare two Value structs */
-bool value_compare(const Value *left, const Value *right, int *result);
+ValueStatus value_compare(const Value *left, const Value *right, int *result);
 
 /* Check if 2 Data Types are compatible */
 bool value_types_compatible(DataType left, DataType right);

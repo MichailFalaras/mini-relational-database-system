@@ -154,7 +154,9 @@ bool row_equals(const Row *left, const Row *right) {
     for (uint32_t i = 0; i < left->n_columns; i++) {
         int comp = 0;
 
-        if (!value_compare(left->values[i], right->values[i], &comp)) {
+        /* Since we are comparing 2 rows col-by-col, then UKNOWN shouldn't be flagged as an error. */
+        ValueStatus val_status = value_compare(left->values[i], right->values[i], &comp);
+        if (val_status != VALUE_STATUS_SUCCESS && val_status != VALUE_STATUS_UNKNOWN) {
             return false;
         }
 

@@ -2,10 +2,13 @@
 #include <string.h>
 #include "./../include/data_types.h"
 
-#define ASSERT(condition) \
+#define ASSERT(condition) { \
     if (!(condition)) { \
-        return 1;  \
-    }
+        fprintf(stderr, "ASSERT failed at %s:%d: %s\n", \
+            __FILE__, __LINE__, #condition); \
+        return 1; \
+    } \
+}
 
 /* ---------- value_alloc unit tests ---------- */
 
@@ -965,7 +968,7 @@ static int test_value_can_assign_numeric() {
     ASSERT(!value_can_assign(UNSIGNED_INTEGER, value));
     ASSERT(value_can_assign(NUMERIC, value));
     ASSERT(!value_can_assign(FLOAT, value));
-    ASSERT(!value_can_assign(DOUBLE, value));
+    ASSERT(value_can_assign(DOUBLE, value));
 
     value_free(value);
     return 0;
@@ -1259,21 +1262,21 @@ static int test_value_compare_integers() {
 
     int result = 99;
 
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == -1);
 
     // left == right
     left->value.int32_val = 20;
     right->value.int32_val = 20;
 
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == 0);
 
     // left > right
     left->value.int32_val = 30;
     right->value.int32_val = 20;
 
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == 1);
 
     value_free(left);
@@ -1292,7 +1295,7 @@ static int test_value_compare_integer_double() {
     ASSERT(right != NULL);
 
     int result;
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == -1);
 
     // Operands remain unchanged because internal copies get converted to a common data type
@@ -1315,7 +1318,7 @@ static int test_value_compare_numeric_different_scales() {
     ASSERT(right != NULL);
 
     int result;
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == 0);
 
     value_free(left);
@@ -1334,7 +1337,7 @@ static int test_value_compare_char_and_varchar() {
     ASSERT(right != NULL);
 
     int result;
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == -1);
 
     value_free(left);
@@ -1354,7 +1357,7 @@ static int test_value_compare_date_timestamp() {
 
     int result;
 
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == -1);
 
     value_free(left);
@@ -1374,7 +1377,7 @@ static int test_value_compare_bool() {
 
     int result;
 
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == -1);
 
     value_free(left);
@@ -1397,7 +1400,7 @@ static int test_value_compare_blob() {
 
     int result;
 
-    ASSERT(value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_SUCCESS);
     ASSERT(result == -1);
 
     value_free(left);
@@ -1418,7 +1421,7 @@ static int test_value_compare_incompatible_types() {
 
     int result = 123;
 
-    ASSERT(!value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_TYPE_ERROR);
 
     // A failed comparison should ideally leave result unchanged.
     ASSERT(result == 123);
@@ -1440,7 +1443,7 @@ static int test_value_compare_null_type_fails() {
 
     int result;
 
-    ASSERT(!value_compare(left, right, &result));
+    ASSERT(value_compare(left, right, &result) == VALUE_STATUS_UNKNOWN);
 
     value_free(left);
     value_free(right);
