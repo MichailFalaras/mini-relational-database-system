@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <encoding.h>
 
 typedef struct pager Pager;
 typedef struct table Table;
@@ -20,6 +21,17 @@ typedef struct btree_cell_contents BTreeCellContents;
 typedef struct btree_cell_view BTreeCellView;
 typedef struct btree_index_spec BTreeIndexSpec;
 typedef enum aggregate_function_type AggregateFunctionType;
+
+
+/*typedef struct metadata_reader {
+    const uint8_t *buffer;
+    size_t size;
+    size_t offset;
+} MetadataReader;
+
+bool metadata_reader_read(MetadataReader *reader, void *destination, size_t num_bytes);*/
+
+
 
 /* Serialize/Deserialize cell contents type agnostic functions. */
 extern bool serialize_cell_contents(uint8_t *write_offset, BTreePage *btree_page, BTreeCellContents *cell, BTreeIndexSpec *spec);
@@ -85,19 +97,21 @@ extern bool serialize_literal_value(uint8_t **write_offset, const Value *literal
 
 extern bool serialize_expression_node(uint8_t **write_offset, const ExpressionNode *expr_node);
 
-extern bool deserialize_index_metadata(Pager *pager, BTreeCellContents *catalog_cell, Index **index);
+extern bool deserialize_index_metadata(EncodingByteReader *reader, const BTreeCellContents *catalog_cell,
+    Index **index);
 
-extern bool deserialize_table_metadata(Pager *pager, BTreeCellContents *catalog_cell, Table **table);
+extern bool deserialize_table_metadata(EncodingByteReader *reader, const BTreeCellContents *catalog_cell,
+    Table **table);
 
-extern Schema *deserialize_schema_metadata(uint8_t **read_offset);
+extern Schema *deserialize_schema_metadata(EncodingByteReader *reader);
 
-extern Column *deserialize_column(uint8_t **read_offset);
+extern Column *deserialize_column(EncodingByteReader *reader);
 
-extern Constraint *deserialize_constraint(uint8_t **read_offset);
+extern Constraint *deserialize_constraint(EncodingByteReader *reader);
 
-extern Value *deserialize_literal_value(uint8_t **read_offset);
+extern Value *deserialize_literal_value(EncodingByteReader *reader);
 
-extern ExpressionNode *deserialize_expression_node(uint8_t **read_offset);
+extern ExpressionNode *deserialize_expression_node(EncodingByteReader *reader);
 
 /* ---------- RESERVED PAGE CONTENTS --------- */
 

@@ -123,45 +123,66 @@ bool persist_catalog_payload(CatalogRecordInfo *record_info, uint8_t **write_off
 }
 
 /* Deserialize Catalog Payload. (Table/Index metadata). */
-bool read_catalog_payload(Pager *pager, CatalogRecordInfo *record_info, BTreeCellContents *catalog_cell) {
-    if (!record_info || record_info->type > CATALOG_INDEX
-        || record_info->table_name[0] == '\0' || !record_info->root_page_num
-        || (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+bool read_catalog_payload(EncodingByteReader *reader, CatalogRecordInfo *record_info,
+    const BTreeCellContents *catalog_cell) {
+    if (!reader || !reader->src) {
         return false;
     }
 
-    if (!catalog_cell || catalog_cell->type != BTREE_LEAF_NODE
-        || catalog_cell->num_keys != CATALOG_KEY_COUNT || !catalog_cell->keys
-        || !catalog_cell->keys[0] || !catalog_cell->keys[1] || !catalog_cell->keys[2]
-        || catalog_cell->keys[0]->type != CHAR || catalog_cell->keys[0]->value.char_val.n > 64
-        || !catalog_cell->keys[0]->value.char_val.string || catalog_cell->keys[0]->value.char_val.string[0] == '\0'
-        || catalog_cell->keys[1]->type != UNSIGNED_INTEGER || catalog_cell->keys[1]->value.uint32_val > 1
-        || catalog_cell->keys[2]->type != CHAR || catalog_cell->keys[2]->value.char_val.n > 64
-        || !catalog_cell->keys[2]->value.char_val.string
-        || catalog_cell->key_size != CATALOG_KEY_SIZE || catalog_cell->cell_size != CATALOG_CELL_SIZE
-        || !catalog_cell->BTreePayload.catalog || catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !catalog_cell->BTreePayload.catalog->root_page_num || !catalog_cell->BTreePayload.catalog->metadata_page_num
-        || (catalog_cell->BTreePayload.catalog->type == CATALOG_INDEX && !strcmp(catalog_cell->keys[2]->value.char_val.string, ""))) {
+    if (!record_info || 
+        record_info->type > CATALOG_INDEX || 
+        record_info->table_name[0] == '\0' || 
+        !record_info->root_page_num || 
+        (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+        return false;
+    }
+
+    if (!catalog_cell || catalog_cell->type != BTREE_LEAF_NODE || 
+        catalog_cell->num_keys != CATALOG_KEY_COUNT || 
+        !catalog_cell->keys || 
+        !catalog_cell->keys[0] || !catalog_cell->keys[1] || !catalog_cell->keys[2] ||
+        catalog_cell->keys[0]->type != CHAR || 
+        catalog_cell->keys[0]->value.char_val.n > 64 || 
+        !catalog_cell->keys[0]->value.char_val.string || 
+        catalog_cell->keys[0]->value.char_val.string[0] == '\0' || 
+        catalog_cell->keys[1]->type != UNSIGNED_INTEGER || 
+        catalog_cell->keys[1]->value.uint32_val > 1 || 
+        catalog_cell->keys[2]->type != CHAR || 
+        catalog_cell->keys[2]->value.char_val.n > 64 || 
+        !catalog_cell->keys[2]->value.char_val.string || 
+        catalog_cell->key_size != CATALOG_KEY_SIZE || catalog_cell->cell_size != CATALOG_CELL_SIZE || 
+        !catalog_cell->BTreePayload.catalog || 
+        catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX || 
+        !catalog_cell->BTreePayload.catalog->root_page_num || 
+        !catalog_cell->BTreePayload.catalog->metadata_page_num || 
+        (catalog_cell->BTreePayload.catalog->type == CATALOG_INDEX && 
+            !strcmp(catalog_cell->keys[2]->value.char_val.string, ""))) {
+        return false;
+    }
+
+    // Ensure the requested record and actual cell agree
+    if (record_info->type != catalog_cell->BTreePayload.catalog->type) {
         return false;
     }
 
     switch (record_info->type) {
         case CATALOG_TABLE:
-            if (!deserialize_table_metadata(pager, catalog_cell, &record_info->object.table)) {
+            if (record_info->object.table) {
                 return false;
             }
-            break;
+
+            return deserialize_table_metadata(reader, catalog_cell, &record_info->object.table);
+
         case CATALOG_INDEX:
-            if (!deserialize_index_metadata(pager, catalog_cell, &record_info->object.index)) {
+            if (record_info->object.index) {
                 return false;
             }
-            break;
+
+            return deserialize_index_metadata(reader, catalog_cell, &record_info->object.index);
+
         default:
-            fprintf(stderr, "catalog_persist_metadata_page: Catalog Entry Type does not match.\n");
             return false;
     }
-
-    return true;
 }
 
 /* BTree → Catalog Status. */
@@ -234,48 +255,44 @@ bool is_page_in_metadata_pages(CatalogMetadataPages *metadata_pages, uint32_t pa
  *
  * (Infinite loops or out of bound page numbers are invalid and thrown away). */
 bool visit_metadata_pages(Pager *pager, uint32_t metadata_page_num, CatalogMetadataPages *metadata_pages) {
-    if (!metadata_page_num || !metadata_pages) {
+    if (!pager || 
+        !metadata_pages || metadata_pages->num_pages != 0 || 
+        !metadata_page_num || metadata_page_num >= pager->num_pages || metadata_page_num >= MAX_PAGES) {
         return false;
     }
 
-    Page *curr = pager_get_page(pager, metadata_page_num);
-    if (!curr) {
-        return false;
-    }
+    uint32_t page_num = metadata_page_num;
 
-    metadata_pages->pages[metadata_pages->num_pages] = curr;
-    metadata_pages->num_pages++;
-
-    uint32_t next_page_num = get_next_metadata_page_num(curr);
-
-    while (next_page_num != 0) {
-        if (next_page_num >= pager->num_pages
-            || next_page_num >= MAX_PAGES
-            || metadata_pages->num_pages >= MAX_PAGES) {
-            goto page_cleanup;
-        } 
-
-        if (is_page_in_metadata_pages(metadata_pages, next_page_num)) {
-            goto page_cleanup;
+    while (page_num != 0) {
+        if (page_num == SUPERBLOCK_PAGE_NUM || page_num >= pager->num_pages ||
+            page_num >= MAX_PAGES || metadata_pages->num_pages >= MAX_PAGES) {
+            goto cleanup;
         }
 
-        curr = pager_get_page(pager, next_page_num);
-        if (!curr) {
-            goto page_cleanup;
+        if (is_page_in_metadata_pages(metadata_pages, page_num)) {
+            goto cleanup;
         }
 
-        next_page_num = get_next_metadata_page_num(curr);
-        metadata_pages->pages[metadata_pages->num_pages] = curr;
+        Page *page = pager_get_page(pager, page_num);
+
+        if (!page) {
+            goto cleanup;
+        }
+
+        metadata_pages->pages[metadata_pages->num_pages] = page;
         metadata_pages->num_pages++;
+
+        page_num = get_next_metadata_page_num(page);
     }
 
     return true;
 
-page_cleanup:
+cleanup:
     for (uint32_t i = 0; i < metadata_pages->num_pages; i++) {
         metadata_pages->pages[i] = NULL;
     }
 
+    metadata_pages->num_pages = 0;
     return false;
 }
 

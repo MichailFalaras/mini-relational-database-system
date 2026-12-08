@@ -23,7 +23,8 @@ size_t get_catalog_payload_serialized_size(CatalogRecordInfo *record_info);
 bool persist_catalog_payload(CatalogRecordInfo *record_info, uint8_t **write_offset);
 
 /* Deserialize Catalog Payload. (Table/Index metadata). */
-bool read_catalog_payload(Pager *pager, CatalogRecordInfo *record_info, BTreeCellContents *catalog_cell);
+bool read_catalog_payload(EncodingByteReader *reader, CatalogRecordInfo *record_info,
+    const BTreeCellContents *catalog_cell);
 
 /* BTree → Catalog Status. */
 CatalogStatus btree_to_catalog_status(BTreeStatus status);

@@ -12,6 +12,8 @@
 #include "../../include/index.h"
 #include "../../include/encoding.h"
 #include "catalog_utils.h"
+#include "../../include/table.h"
+#include "../serialize/serialize_utils.h"
 
 /* Create Catalog struct and create System Catalog Root Page
  * through catalog_initialize().
@@ -430,110 +432,145 @@ page_cleanup: // Safe cleanup without calling catalog_release_metadata_pages
  * Metadata Pages to reconstruct Table/Index Metadata and
  * Catalog Cell to reconstruct Table/Index names and Index's root page number
  * (originally stored inside CatalogPayload/keys). */
-CatalogStatus catalog_read_metadata_pages(const Catalog *catalog, BTreeCellContents *catalog_cell, CatalogRecordInfo *record_info,
-    uint32_t metadata_page_num) {
-    if (!catalog || !catalog->btree 
-        || !catalog->btree->pager || !catalog->btree->root_page_num
-        || !catalog->spec.schema || catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD
-        || catalog->spec.key_size != CATALOG_KEY_SIZE || !catalog->spec.is_unique 
-        || !catalog->spec.index_key || !catalog->spec.index_key->column_index_array
-        || !catalog->spec.index_key->num_columns || !catalog->spec.column_types) {
+CatalogStatus catalog_read_metadata_pages(const Catalog *catalog, BTreeCellContents *catalog_cell, 
+    CatalogRecordInfo *record_info, uint32_t metadata_page_num) {
+    if (!catalog || !catalog->btree || !catalog->btree->pager || !catalog->btree->root_page_num || 
+        !catalog->spec.schema || 
+        catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD || 
+        catalog->spec.key_size != CATALOG_KEY_SIZE || 
+        !catalog->spec.is_unique || !catalog->spec.index_key || 
+        !catalog->spec.index_key->column_index_array || 
+        !catalog->spec.index_key->num_columns || 
+        !catalog->spec.column_types) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!record_info || record_info->type > CATALOG_INDEX
-        || record_info->table_name[0] == '\0' || !record_info->root_page_num
-        || (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+    if (!record_info || record_info->type > CATALOG_INDEX || record_info->table_name[0] == '\0' || 
+        !record_info->root_page_num || 
+        (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!catalog_cell || catalog_cell->type != BTREE_LEAF_NODE
-        || catalog_cell->num_keys != CATALOG_KEY_COUNT || !catalog_cell->keys
-        || !catalog_cell->keys[0] || !catalog_cell->keys[1] || !catalog_cell->keys[2]
-        || catalog_cell->keys[0]->type != CHAR || catalog_cell->keys[0]->value.char_val.n > 64
-        || !catalog_cell->keys[0]->value.char_val.string || catalog_cell->keys[0]->value.char_val.string[0] == '\0'
-        || catalog_cell->keys[1]->type != UNSIGNED_INTEGER || catalog_cell->keys[1]->value.uint32_val > 1
-        || catalog_cell->keys[2]->type != CHAR || catalog_cell->keys[2]->value.char_val.n > 64
-        || !catalog_cell->keys[2]->value.char_val.string
-        || catalog_cell->key_size != CATALOG_KEY_SIZE || catalog_cell->cell_size != CATALOG_CELL_SIZE
-        || !catalog_cell->BTreePayload.catalog || catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !catalog_cell->BTreePayload.catalog->root_page_num || !catalog_cell->BTreePayload.catalog->metadata_page_num
-        || (catalog_cell->BTreePayload.catalog->type == CATALOG_INDEX && !strcmp(catalog_cell->keys[2]->value.char_val.string, ""))) {
+    // Destination must not already contain an object
+    if (record_info->type == CATALOG_TABLE && record_info->object.table) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!metadata_page_num) {
+    if (record_info->type == CATALOG_INDEX && record_info->object.index) {
         return CATALOG_INVALID_ARGUMENTS;
+    }
+
+    if (!catalog_cell || 
+        catalog_cell->type != BTREE_LEAF_NODE || catalog_cell->num_keys != CATALOG_KEY_COUNT || 
+        !catalog_cell->keys || !catalog_cell->keys[0] || !catalog_cell->keys[1] || !catalog_cell->keys[2]
+        || catalog_cell->keys[0]->type != CHAR || 
+        catalog_cell->keys[0]->value.char_val.n > 64 || 
+        !catalog_cell->keys[0]->value.char_val.string || 
+        catalog_cell->keys[0]->value.char_val.string[0] == '\0' || 
+        catalog_cell->keys[1]->type != UNSIGNED_INTEGER || 
+        catalog_cell->keys[1]->value.uint32_val > 1 || 
+        catalog_cell->keys[2]->type != CHAR || 
+        catalog_cell->keys[2]->value.char_val.n > 64 || 
+        !catalog_cell->keys[2]->value.char_val.string || 
+        catalog_cell->key_size != CATALOG_KEY_SIZE || catalog_cell->cell_size != CATALOG_CELL_SIZE || 
+        !catalog_cell->BTreePayload.catalog || 
+        catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX || 
+        !catalog_cell->BTreePayload.catalog->root_page_num || 
+        !catalog_cell->BTreePayload.catalog->metadata_page_num || 
+        (catalog_cell->BTreePayload.catalog->type == CATALOG_INDEX
+            && !strcmp(catalog_cell->keys[2]->value.char_val.string, ""))) {
+        return CATALOG_INVALID_ARGUMENTS;
+    }
+
+    if (record_info->type != catalog_cell->BTreePayload.catalog->type) {
+        return CATALOG_INVALID_ARGUMENTS;
+    }
+
+    if (!metadata_page_num || 
+        metadata_page_num != catalog_cell->BTreePayload.catalog->metadata_page_num) {
+        return CATALOG_INVALID_ARGUMENTS;
+    }
+
+    CatalogMetadataPages metadata_pages = {0};
+
+    // Visit metadata pages to acquire their number to use for buffer allocation
+    if (!visit_metadata_pages(catalog->btree->pager, metadata_page_num, &metadata_pages)) {
+        return CATALOG_ERROR;
+    }
+
+    if (metadata_pages.num_pages == 0) {
+        return CATALOG_ERROR;
     }
 
     // Create a buffer to store all metadata at once
-    uint32_t serialized_size = get_catalog_payload_serialized_size(record_info);
-    uint8_t *buffer = (uint8_t *) calloc(serialized_size, sizeof(uint8_t));
+    size_t buffer_size = metadata_pages.num_pages * METADATA_PAGE_PAYLOAD_SIZE;
+
+    uint8_t *buffer = (uint8_t *) malloc(buffer_size);
+
     if (!buffer) {
         return CATALOG_ERROR;
     }
-    uint8_t *buffer_write = buffer;
 
-    uint32_t page_num = metadata_page_num;
-    uint32_t remaining_size = serialized_size;
-    uint32_t bytes_to_write = (remaining_size < METADATA_PAGE_PAYLOAD_SIZE) ? 
-                                    remaining_size : METADATA_PAGE_PAYLOAD_SIZE;
+    uint8_t *write_offset = buffer;
 
-    CatalogMetadataPages metadata_pages = {0};
-    do {
-        if (page_num == SUPERBLOCK_PAGE_NUM) {
-            free(buffer);
-            return CATALOG_ERROR;
-        }
+    // Copy payloads from every metadata page
+    for (uint32_t i = 0; i < metadata_pages.num_pages; i++) {
+        memcpy(
+            write_offset,
+            metadata_pages.pages[i]->page_data + sizeof(uint32_t),
+            METADATA_PAGE_PAYLOAD_SIZE
+        );
 
-        if (page_num >= catalog->btree->pager->num_pages
-            || page_num >= MAX_PAGES
-            || metadata_pages.num_pages >= MAX_PAGES) {
-            free(buffer);
-            return CATALOG_ERROR;
-        }
+        write_offset += METADATA_PAGE_PAYLOAD_SIZE;
+    }
 
-        // Check for circle connections
-        if (is_page_in_metadata_pages(&metadata_pages, page_num)) {
-            free(buffer);
-            return CATALOG_ERROR;
-        }
+    // Reconstruct metadata from the complete buffer
+    EncodingByteReader reader = {0};
 
-        if (remaining_size < METADATA_PAGE_PAYLOAD_SIZE) {
-            bytes_to_write = remaining_size;
-        }
-
-        Page *page = pager_get_page(catalog->btree->pager, page_num);
-        if (!page) {
-            free(buffer);
-            return CATALOG_ERROR;
-        }
-        metadata_pages.pages[metadata_pages.num_pages] = page;
-        metadata_pages.num_pages++;
-
-        page_num = get_next_metadata_page_num(page);
-
-        memcpy(buffer_write, page->page_data + sizeof(uint32_t), bytes_to_write);
-        buffer_write += bytes_to_write;
-        remaining_size -= bytes_to_write;
-    } while (remaining_size > 0);
-
-    /* Meaning there are more allocated metadata pages than needed, since
-     * normally there are as many metadata pages as needed to store all serialized objects.*/
-    if (page_num != 0) {
+    if (!encoding_reader_init(&reader, buffer, buffer_size)) {
         free(buffer);
         return CATALOG_ERROR;
     }
 
-    // Then reconstruct Table/Index stored in CatalogRecordInfo
-    // from buffer
-    if (!read_catalog_payload(catalog->btree->pager, record_info, catalog_cell)) {
+    if (!read_catalog_payload(&reader, record_info, catalog_cell)) {
         free(buffer);
         return CATALOG_ERROR;
+    }
+
+    if (reader.remaining > buffer_size) {
+        goto cleanup_object;
+    }
+
+    size_t bytes_consumed = (size_t) (buffer_size - reader.remaining);
+    size_t serialized_size = get_catalog_payload_serialized_size(record_info);
+
+    if (!serialized_size || bytes_consumed != serialized_size) {
+        goto cleanup_object;
+    }
+
+    // Validate that the number of pages matches the reconstructed object's serialized size
+    size_t required_pages = 1 + (serialized_size - 1) / METADATA_PAGE_PAYLOAD_SIZE;
+
+    if (required_pages != metadata_pages.num_pages) {
+        goto cleanup_object;
     }
 
     free(buffer);
+
     return CATALOG_SUCCESS;
+
+cleanup_object:
+    if (record_info->type == CATALOG_TABLE) {
+        table_free(record_info->object.table);
+        record_info->object.table = NULL;
+    }
+    else if (record_info->type == CATALOG_INDEX) {
+        index_free(record_info->object.index);
+        record_info->object.index = NULL;
+    }
+
+    free(buffer);
+    return CATALOG_ERROR;
 }
 
 /* Release all Metadata Pages from last to first. */
