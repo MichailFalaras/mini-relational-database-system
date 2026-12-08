@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <stddef.h>
 
 /* Statically assert both float and double are 4 and 8 bytes accordingly.
  * It doesn't verify a certain architecture.
@@ -17,7 +18,7 @@ static_assert(sizeof(double) == 8);
  * by giving the estimated remaining size of the buffer we're reading from. */
 typedef struct encoding_byte_reader {
     const uint8_t *src;
-    uint32_t remaining;
+    size_t remaining;
 } EncodingByteReader;
 
 /* Solving Portability by storing/serializing data in Little-Endian format. */
