@@ -837,6 +837,76 @@ static int test_metadata_reconstruction_and_metadata_page_update() {
     return 0;
 }
 
+static int test_empty_database_reopen() {
+    const char *pathname = "build/database_db4_1.db";
+    Database *db = NULL;
+    int result = 1;
+
+    if (unlink(pathname) < 0 && errno != ENOENT) {
+        return 1;
+    }
+
+    db = database_open(pathname);
+
+    if (!db || !db->pager || !db->tables || !db->catalog || !db->catalog->btree ||
+        db->table_count != 0 || db->pager->num_pages != 2) {
+        goto cleanup;
+    }
+
+    uint32_t catalog_root_page_num = db->catalog->btree->root_page_num;
+
+    bool close_succeeded = database_close(db);
+    db = NULL;
+
+    if (!close_succeeded) {
+        goto cleanup;
+    }
+
+    db = database_open(pathname);
+
+    if (!db || !db->pager || !db->tables || !db->catalog || !db->catalog->btree ||
+        db->table_count != 0 || db->pager->num_pages != 2) {
+        goto cleanup;
+    }
+
+    if (db->pager->file_length != 2 * PAGE_SIZE) {
+        goto cleanup;
+    }
+
+    // Verify that the System Catalog root was preserved
+    if (db->catalog->btree->root_page_num != catalog_root_page_num) {
+        goto cleanup;
+    }
+
+    // Verify that no Table metadata was reconstructed
+    for (uint32_t i = 0; i < MAX_TABLES; i++) {
+        if (db->tables[i] != NULL) {
+            goto cleanup;
+        }
+    }
+
+    // Close the reopened database
+    close_succeeded = database_close(db);
+    db = NULL;
+
+    if (!close_succeeded) {
+        goto cleanup;
+    }
+
+    result = 0;
+
+cleanup:
+    if (db) {
+        database_free(db);
+    }
+
+    if (unlink(pathname) < 0 && errno != ENOENT) {
+        result = 1;
+    }
+
+    return result;
+}
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -874,6 +944,8 @@ int main(int argc, char *argv[]) {
     generate_output(result, 4, "test_invalid_database_close");
     result = test_metadata_reconstruction_and_metadata_page_update();
     generate_output(result, 5, "test_metadata_reconstruction_and_metadata_page_update");
+    result = test_empty_database_reopen();
+    generate_output(result, 6, "test_empty_database_reopen");
     
     return 0;
 }

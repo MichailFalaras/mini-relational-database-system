@@ -1850,6 +1850,23 @@ static int test_catalog_scan() {
     Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
     if (!catalog) { return -1; }
 
+    /* ----- SCAN IN EMPTY CATALOG LEAF NODE ROOT ----- */
+    {
+        CatalogLookupResult lookup_result = {0};
+
+        CatalogLookupStatus lookup_status =
+            catalog_scan(catalog, &lookup_result);
+
+        ASSERT(lookup_status == CATALOG_LOOKUP_SUCCESS);
+        ASSERT(lookup_result.num_records == 0);
+        ASSERT(lookup_result.records == NULL);
+
+        catalog_lookup_result_free(
+            &lookup_result,
+            &catalog->spec
+        );
+    }
+
     /* Max out system catalog empty leaf node root. */
     int res = insert_catalog_cells(catalog, 0, 1);
     if (res == -1) { return -1; }
@@ -1965,15 +1982,6 @@ static int test_invalid_catalog_scan() {
     uint32_t system_catalog_root_page_num = UINT32_MAX;
     Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
     if (!catalog) { return -1; }
-
-    /* ----- SCAN IN EMPTY CATALOG LEAF NODE ROOT ----- */
-    {
-        CatalogLookupResult lookup_result = {0};
-        CatalogLookupStatus lookup_status = catalog_scan(catalog, &lookup_result);
-        ASSERT(lookup_status == CATALOG_LOOKUP_ERROR);
-
-        catalog_lookup_result_free(&lookup_result, &catalog->spec);
-    }
 
     int res = insert_catalog_cells(catalog, 1, 27);
     if (res == -1) { return -1; }

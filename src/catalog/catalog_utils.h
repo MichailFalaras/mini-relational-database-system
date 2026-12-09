@@ -46,7 +46,7 @@ CatalogPayload *catalog_payload_copy(const CatalogPayload *payload);
 
 /* BTreeSearchEntries to CatalogLookupResult. */
 bool btree_search_entries_to_lookup_result(BTreeIndexSpec *spec, BTreeSearchEntries *search_entries,
-    CatalogLookupResult **lookup_result);
+    CatalogLookupResult *lookup_result);
 
 /* BTreeCellContents to CatalogRecordInfo for lookup purposes. */
 bool btree_cell_contents_to_catalog_record_info(BTreeIndexSpec *spec, BTreeCellContents *cell, CatalogRecordInfo *record_info);

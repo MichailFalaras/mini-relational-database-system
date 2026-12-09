@@ -371,39 +371,58 @@ CatalogPayload *catalog_payload_copy(const CatalogPayload *payload) {
 }
 
 /* BTreeSearchEntries to CatalogLookupResult. */
-bool btree_search_entries_to_lookup_result(BTreeIndexSpec *spec, BTreeSearchEntries *search_entries, CatalogLookupResult **lookup_result) {
-    if (!search_entries || !search_entries->entries
-        || !search_entries->capacity || !search_entries->count) {
+bool btree_search_entries_to_lookup_result(BTreeIndexSpec *spec, BTreeSearchEntries *search_entries,
+    CatalogLookupResult *lookup_result) {
+    if (!search_entries || !lookup_result || !spec) {
         return false;
     }
 
-    if ( !spec->schema || spec->payload_type != BTREE_CATALOG_PAYLOAD
-        || spec->key_size != CATALOG_KEY_SIZE || !spec->is_unique 
-        || !spec->index_key || !spec->index_key->column_index_array
-        || !spec->index_key->num_columns || !spec->column_types) {
+    if (!spec->schema || spec->payload_type != BTREE_CATALOG_PAYLOAD || 
+        spec->key_size != CATALOG_KEY_SIZE || !spec->is_unique || !spec->index_key || 
+        !spec->index_key->column_index_array || 
+        !spec->index_key->num_columns || 
+        !spec->column_types) {
         return false;
     }
 
-    if (!lookup_result || !(*lookup_result)) {
+    // The output result must initially be empty
+    if (lookup_result->records || lookup_result->num_records) {
         return false;
     }
 
-    (*lookup_result)->num_records = search_entries->count;
-    (*lookup_result)->records = (CatalogRecord *) calloc((*lookup_result)->num_records, sizeof(CatalogRecord));
-    if (!(*lookup_result)->records) {
-        (*lookup_result)->num_records = 0;
+    // Validate search result consistency
+    if (search_entries->count > search_entries->capacity
+        || (search_entries->capacity && !search_entries->entries)
+        || (!search_entries->capacity && search_entries->entries)) {
         return false;
     }
 
-    for (uint32_t i = 0; i < (*lookup_result)->num_records; i++) {
-        (*lookup_result)->records[i].cell = btree_cell_contents_copy(&search_entries->entries[i].cell, spec);
-        if (!(*lookup_result)->records[i].cell) {
-            catalog_lookup_result_free(*lookup_result, spec);
+    // An empty search result is a valid result
+    if (search_entries->count == 0) {
+        return true;
+    }
+
+    // Allocate the catalog records array
+    lookup_result->records = (CatalogRecord *) calloc(search_entries->count, sizeof(CatalogRecord));
+
+    if (!lookup_result->records) {
+        return false;
+    }
+
+    // Copy all B-Tree search entries
+    for (uint32_t i = 0; i < search_entries->count; i++) {
+        lookup_result->records[i].cell = 
+            btree_cell_contents_copy(&search_entries->entries[i].cell, spec);
+
+        if (!lookup_result->records[i].cell) {
+            catalog_lookup_result_free(lookup_result, spec);
             return false;
         }
 
-        (*lookup_result)->records[i].cell_index = search_entries->entries[i].cell_index;
-        (*lookup_result)->records[i].page_num = search_entries->entries[i].page_num;
+        lookup_result->records[i].cell_index = search_entries->entries[i].cell_index;
+        lookup_result->records[i].page_num = search_entries->entries[i].page_num;
+
+        lookup_result->num_records++;
     }
 
     return true;

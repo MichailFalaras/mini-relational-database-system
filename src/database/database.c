@@ -112,19 +112,17 @@ Database *database_open(const char *pathname) {
         CatalogLookupStatus status = catalog_scan(db->catalog, &lookup_result);
 
         if (status != CATALOG_LOOKUP_SUCCESS) {
+            database_free(db);
+            return NULL;
+        }
+
+        if (!reconstruct_system_catalog(db, &lookup_result)) {
             catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
             database_free(db);
             return NULL;
         }
 
-        bool reconstructed = reconstruct_system_catalog(db, &lookup_result);
-
         catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-
-        if (!reconstructed) {
-            database_free(db);
-            return NULL;
-        }
     }
 
     return db;

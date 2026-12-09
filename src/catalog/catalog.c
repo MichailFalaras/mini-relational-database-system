@@ -639,13 +639,25 @@ CatalogLookupStatus catalog_scan(const Catalog *catalog, CatalogLookupResult *lo
     }
     
     BTreeSearchEntries search_entries = {0};
-    BTreeStatus status = btree_find_range_keys(catalog->btree, (BTreeIndexSpec *) &(catalog->spec),
-                                            NULL, true, NULL, true, &search_entries);
+    
+    BTreeStatus status = btree_find_range_keys(
+        catalog->btree, 
+        (BTreeIndexSpec *) &(catalog->spec), 
+        NULL, 
+        true, 
+        NULL, 
+        true,
+        &search_entries
+    );
+    
     if (status != BTREE_SUCCESS) {
         return btree_to_catalog_lookup_status(status);
     }
 
-    if (!btree_search_entries_to_lookup_result((BTreeIndexSpec *) &(catalog->spec), &search_entries, &lookup_result)) {
+    if (!btree_search_entries_to_lookup_result(
+            (BTreeIndexSpec *) &(catalog->spec), 
+            &search_entries, 
+            lookup_result)) {
         btree_search_entries_free(&search_entries, (BTreeIndexSpec *) &catalog->spec);
         return CATALOG_LOOKUP_ERROR;
     }
