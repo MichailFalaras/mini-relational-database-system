@@ -65,7 +65,14 @@ Pager *pager_open(const char *pathname) {
         return NULL;
     }
 
-    int fd = open(pathname, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+    int flags = O_RDWR | O_CREAT;
+
+    #ifdef O_BINARY
+        flags |= O_BINARY;
+    #endif
+
+    int fd = open(pathname, flags, S_IRUSR | S_IWUSR);
+
     if (fd == -1) {
         perror("pager_open");
         return NULL;

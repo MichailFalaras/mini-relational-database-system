@@ -67,7 +67,11 @@ static int test_opening_empty_filename() {
 static int test_invalid_file_length() {
     const char *db_path = "build/invalid_length.db";
 
-    int fd = open(db_path, O_WRONLY | O_CREAT | O_TRUNC, S_IWUSR);
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_BINARY
+    flags |= O_BINARY;
+#endif
+    int fd = open(db_path, flags, S_IWUSR);
     if (fd < 0) {
         perror("test_invalid_file_length");
         exit(1);
@@ -76,9 +80,9 @@ static int test_invalid_file_length() {
     char buffer[5000];
     memset(buffer, 0, 5000);
     ssize_t res = write(fd, buffer, 5000);
-    if (res < 0) {
-        perror("test_invalid_file_length");
-        exit(1);
+    int close_result = close(fd);
+    if (res != (ssize_t)sizeof(buffer) || close_result != 0) {
+        return 1;
     }
 
     Pager *pager = pager_open(db_path);
@@ -123,7 +127,7 @@ static int test_page_loading_existing_page() {
     Pager *pager = pager_open(db_path);
     /* page_nums: 0, 1 */
     ASSERT(pager->num_pages == 2);
-    ASSERT(pager->file_length = 2 * PAGE_SIZE);
+    ASSERT(pager->file_length == 2 * PAGE_SIZE);
 
     uint32_t page_num = 1;
     Page *page = pager_get_page(pager, page_num);
@@ -393,6 +397,90 @@ static int test_evict_all_pages() {
     return 0;
 }
 
+/* Verify binary data survives flushing adjacent pages and reopening the file. */
+static int test_binary_page_persistence(void) {
+    const char *db_path = "build/database_binary_persistence.db";
+    Pager *pager = NULL;
+    uint32_t page_nums[2] = {0};
+    uint8_t expected[2][PAGE_SIZE];
+    int result = 1;
+
+    if (unlink(db_path) < 0 && errno != ENOENT) {
+        return 1;
+    }
+
+    pager = pager_open(db_path);
+    if (!pager) goto cleanup;
+
+    for (uint32_t p = 0; p < 2; p++) {
+        if (!pager_allocate_page(pager, &page_nums[p])) goto cleanup;
+        if (page_nums[p] != p + 1) goto cleanup;
+        Page *page = pager_get_page(pager, page_nums[p]);
+        if (!page) goto cleanup;
+
+        // Distinct patterns containing every possible byte, including LF, CR and Ctrl+Z.
+        for (uint32_t i = 0; i < PAGE_SIZE; i++) {
+            expected[p][i] = (uint8_t)(p == 0 ? i % 256 : 255 - i % 256);
+        }
+        memcpy(page->page_data, expected[p], PAGE_SIZE);
+        if (!page_mark_dirty(page)) goto cleanup;
+    }
+
+    bool closed = pager_close(pager);
+    pager = NULL;
+    if (!closed) goto cleanup;
+
+    struct stat file_info;
+    if (stat(db_path, &file_info) != 0 || file_info.st_size != 3 * PAGE_SIZE) {
+        fprintf(stderr, "%s: Incorrect physical file size.\n", __func__);
+        goto cleanup;
+    }
+
+    // Read raw disk bytes independently, explicitly using binary mode.
+    FILE *file = fopen(db_path, "rb");
+    if (!file) goto cleanup;
+    uint8_t disk_bytes[PAGE_SIZE];
+    bool disk_ok = true;
+    for (uint32_t p = 0; p < 2; p++) {
+        if (fseek(file, (long)page_nums[p] * PAGE_SIZE, SEEK_SET) != 0 ||
+            fread(disk_bytes, 1, PAGE_SIZE, file) != PAGE_SIZE ||
+            memcmp(disk_bytes, expected[p], PAGE_SIZE) != 0) {
+            fprintf(stderr, "%s: Raw disk page %u differs.\n", __func__, page_nums[p]);
+            disk_ok = false;
+            break;
+        }
+    }
+    if (fclose(file) != 0 || !disk_ok) goto cleanup;
+
+    pager = pager_open(db_path);
+    if (!pager || pager->num_pages != 3 || pager->file_length != 3 * PAGE_SIZE) {
+        goto cleanup;
+    }
+
+    for (uint32_t p = 0; p < 2; p++) {
+        Page *page = pager_get_page(pager, page_nums[p]);
+        if (!page) goto cleanup;
+        for (uint32_t i = 0; i < PAGE_SIZE; i++) {
+            if (page->page_data[i] != expected[p][i]) {
+                fprintf(stderr, "%s: Page %u, offset %u: expected 0x%02X, got 0x%02X\n",
+                    __func__, page_nums[p], i, (unsigned)expected[p][i],
+                    (unsigned)page->page_data[i]);
+                goto cleanup;
+            }
+        }
+    }
+
+    closed = pager_close(pager);
+    pager = NULL;
+    if (!closed) goto cleanup;
+    result = 0;
+
+cleanup:
+    if (pager) pager_close(pager);
+    if (unlink(db_path) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -404,6 +492,7 @@ void generate_output(int result, int test_num, char *test_desc) {
 
 int main(int argc, char *argv[]) {
     int result;
+    int failed = 0;
 
     /* Remove temporary database files to allow the test to
      * run multiple times. */
@@ -425,32 +514,49 @@ int main(int argc, char *argv[]) {
     /* ---------- Unit Tests Results ---------- */
     result = test_opening_new_file();
     generate_output(result, 0, "test_opening_new_file");
+    failed |= (result != 0);
     result = test_opening_existing_file();
     generate_output(result, 1, "test_opening_existing_file");
+    failed |= (result != 0);
     result = test_opening_empty_filename();
     generate_output(result, 2, "test_opening_empty_filename");
+    failed |= (result != 0);
     result = test_invalid_file_length();
     generate_output(result, 3, "test_invalid_file_length");
+    failed |= (result != 0);
     result = test_page_creation_and_clearing();
     generate_output(result, 4, "test_page_creation_and_clearing");
+    failed |= (result != 0);
     result = test_page_loading_existing_page();
     generate_output(result, 5, "test_page_loading_existing_page");
+    failed |= (result != 0);
     result = test_cache_page_retrieval();
     generate_output(result, 6, "test_cache_page_retrieval");
+    failed |= (result != 0);
     result = test_release_and_reuse_page();
     generate_output(result, 7, "test_release_and_reuse_page");
+    failed |= (result != 0);
     result = test_free_list_index_persistence();
     generate_output(result, 8, "test_free_list_index_persistence");
+    failed |= (result != 0);
     result = test_release_reserved_page();
     generate_output(result, 9, "test_release_reserved_page");
+    failed |= (result != 0);
     result = test_double_release_page();
     generate_output(result, 10, "test_double_release_page");
+    failed |= (result != 0);
     result = test_out_of_bounds_release();
     generate_output(result, 11, "test_out_of_bounds_release");
+    failed |= (result != 0);
     result = test_evict_lru_page();
     generate_output(result, 12, "test_evict_lru_page");
+    failed |= (result != 0);
     result = test_evict_all_pages();
     generate_output(result, 13, "test_evict_all_pages");
+    failed |= (result != 0);
+    result = test_binary_page_persistence();
+    generate_output(result, 14, "test_binary_page_persistence");
+    failed |= (result != 0);
 
-    return 0;
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
