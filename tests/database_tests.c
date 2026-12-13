@@ -19,9 +19,11 @@
 #include "../src/catalog/catalog_utils.h"
 #include "../include/index.h"
 #include "../include/serialize.h"
+#include "../src/pager/pager_utils.h"
 
 #define ASSERT(condition) { \
     if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #condition); \
         return 1; \
     } \
 }
@@ -296,7 +298,7 @@ static int test_database_close() {
 
     /* Fill database to have some actual data to close with. */
     int res = fill_database(db, 0, 5);
-    if (res == -1) { return -1; }
+    if (res != 0) { return -1; }
 
     /* Validate database correctly made and stored metadata. */
     ASSERT(db->table_count == 5);
@@ -325,7 +327,7 @@ static int test_invalid_database_close() {
     Database *db = database_open(pathname);
 
     int res = fill_database(db, 0, 5);
-    if (res == -1) { return -1; }
+    if (res != 0) { return -1; }
 
     ASSERT(!database_close(NULL));
     ASSERT(database_close(db));
@@ -339,7 +341,7 @@ static int test_metadata_reconstruction_and_metadata_page_update() {
 
     uint32_t num_catalog_records = 5;
     int res = fill_database(db, 0, num_catalog_records);
-    if (res == -1) { return -1; }
+    if (res != 0) { return -1; }
 
     char *table_names[] = {"table00", "table01", "table02", "table03", "table04"};
     char *index_names[] = {"index00", "index01", "index02", "index03", "index04"};
@@ -907,6 +909,240 @@ cleanup:
     return result;
 }
 
+
+/* ---------- Metadata resizing integration tests ---------- */
+#define CHECK_RESIZE(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #condition); \
+        goto cleanup; \
+    } \
+} while (0)
+
+static bool get_table_metadata_chain(Database *db, const char *name,
+    uint32_t *root, uint32_t *head, uint32_t *ids, uint32_t *count) {
+    CatalogRecordInfo info = {0};
+    CatalogLookupResult lookup = {0};
+    CatalogMetadataPages pages = {0};
+    bool ok = false;
+    strncpy(info.table_name, name, sizeof(info.table_name)-1);
+    info.type = CATALOG_TABLE;
+    if (catalog_lookup_record(db->catalog, &info, &lookup) != CATALOG_LOOKUP_SUCCESS ||
+        lookup.num_records != 1 || !lookup.records || !lookup.records[0].cell ||
+        !lookup.records[0].cell->BTreePayload.catalog) goto cleanup;
+    CatalogPayload *payload = lookup.records[0].cell->BTreePayload.catalog;
+    *root = payload->root_page_num;
+    *head = payload->metadata_page_num;
+    if (!visit_metadata_pages(db->pager, *head, &pages)) goto cleanup;
+    *count = pages.num_pages;
+    for (uint32_t i = 0; i < *count; i++) ids[i] = pages.pages[i]->page_num;
+    ok = true;
+cleanup:
+    catalog_lookup_result_free(&lookup, &db->catalog->spec);
+    return ok;
+}
+
+/* Register a small, empty table and its primary index using the same physical root. */
+static bool create_resize_test_table(Database *db) {
+    Table *table = create_mock_table(db->pager, "table00");
+    Index *index = NULL;
+    IndexKey *key = NULL;
+    BTreeCellContents cell = {0};
+    bool ok = false;
+    bool owned_by_db = false;
+    if (!table) goto cleanup;
+    uint32_t refs[] = {0, 1};
+    key = index_key_create(refs, 2);
+    if (!key) goto cleanup;
+    index = index_create("index00", PRIMARY_INDEX, key, db->pager, true);
+    if (!index || !table_append_index(table, index)) goto cleanup;
+    index = NULL; /* The table now owns it. */
+    CatalogRecordInfo info = {0};
+    strcpy(info.table_name, table->name);
+    info.type = CATALOG_TABLE;
+    info.root_page_num = table->primary_index->root_page_num;
+    info.object.table = table;
+    if (catalog_create_record(db->catalog, &info, &cell) != CATALOG_SUCCESS ||
+        catalog_insert_record(db->catalog, &cell) != CATALOG_SUCCESS) goto cleanup;
+    btree_cell_contents_free(&cell, &db->catalog->spec);
+    info.type = CATALOG_INDEX;
+    strcpy(info.object_name, table->primary_index->name);
+    info.object.index = table->primary_index;
+    if (catalog_create_record(db->catalog, &info, &cell) != CATALOG_SUCCESS ||
+        catalog_insert_record(db->catalog, &cell) != CATALOG_SUCCESS) goto cleanup;
+    if (!database_add_table(db, table)) goto cleanup;
+    owned_by_db = true;
+    ok = true;
+cleanup:
+    btree_cell_contents_free(&cell, &db->catalog->spec);
+    if (key) index_key_free(key);
+    if (index) index_free(index);
+    if (table && !owned_by_db) table_free(table);
+    /* On setup failure, the caller discards the entire temporary database file. */
+    return ok;
+}
+
+/* Change schema metadata only; this deliberately does not test physical ALTER TABLE. */
+static bool grow_mock_table_metadata(Table *table) {
+    for (uint32_t i = 0; i < 128; i++) {
+        if (serialized_table_metadata_size(table) > METADATA_PAGE_PAYLOAD_SIZE) return true;
+        Column col = {0};
+        snprintf(col.name, sizeof(col.name), "extra_%u", i);
+        col.type = UNSIGNED_INTEGER;
+        if (!schema_add_column(table->table_schema, &col)) return false;
+    }
+    return false;
+}
+
+static int run_database_metadata_resize_test(bool shrink) {
+    const char *pathname = shrink ? "build/database_metadata_shrink.db" : "build/database_metadata_grow.db";
+    Database *db = NULL;
+    uint8_t *expected = NULL, *actual = NULL;
+    uint32_t old_root = 0, old_head = 0, old_count = 0, old_ids[MAX_PAGES] = {0};
+    uint32_t root = 0, head = 0, count = 0, ids[MAX_PAGES] = {0};
+    
+    int result = 1;
+    CHECK_RESIZE(unlink(pathname) == 0 || errno == ENOENT);
+    
+    db = database_open(pathname);
+    CHECK_RESIZE(db != NULL);
+    CHECK_RESIZE(create_resize_test_table(db));
+    
+    Table *table = database_find_table(db, "table00");
+    CHECK_RESIZE(table && table->primary_index && table->primary_index->key);
+    
+    uint32_t index_root = table->primary_index->root_page_num;
+    CHECK_RESIZE(get_table_metadata_chain(db, table->name, &old_root, &old_head, old_ids, &old_count));
+    CHECK_RESIZE(old_count == 1);
+    CHECK_RESIZE(old_root == index_root);
+    
+    if (shrink) {
+        /* First create and reopen a genuinely persisted multi-page chain. */
+        CHECK_RESIZE(grow_mock_table_metadata(table));
+        bool closed = database_close(db);
+        db = NULL;
+        CHECK_RESIZE(closed);
+        
+        db = database_open(pathname);
+        CHECK_RESIZE(db != NULL);
+        
+        table = database_find_table(db, "table00");
+        CHECK_RESIZE(table && table->primary_index);
+        CHECK_RESIZE(get_table_metadata_chain(db, table->name, &old_root, &old_head, old_ids, &old_count));
+        CHECK_RESIZE(old_count > 1);
+        
+        Schema *small = create_mock_schema();
+        CHECK_RESIZE(small != NULL);
+        
+        schema_free(table->table_schema);
+        table->table_schema = small;
+    } else {
+        CHECK_RESIZE(grow_mock_table_metadata(table));
+    }
+    
+    /* Explicitly verify statistics as well as schema contents after reopening. */
+    table->row_count = 10;
+    uint32_t expected_columns = table->table_schema->num_columns;
+    for (uint32_t i = 0; i < expected_columns; i++) {
+        table->table_schema->columns[i]->null_rows = i % 4;
+        table->table_schema->columns[i]->non_null_rows = 10 - i % 4;
+    }
+    
+    size_t size = serialized_table_metadata_size(table);
+    CHECK_RESIZE(size != 0);
+    
+    uint32_t required = (uint32_t) (1 + (size - 1) / METADATA_PAGE_PAYLOAD_SIZE);
+    CHECK_RESIZE(shrink ? required < old_count : required > old_count);
+    
+    expected = malloc(size);
+    actual = malloc(size);
+    CHECK_RESIZE(expected && actual);
+    
+    uint8_t *write = expected;
+    
+    for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+
+        Column *column = table->table_schema->columns[i];
+
+        CHECK_RESIZE(column != NULL);
+
+        if ((uint64_t) column->non_null_rows + column->null_rows != table->row_count) {
+
+            fprintf(
+                stderr,
+                "[DEBUG] Invalid statistics BEFORE serialization:\n"
+                "  Column index: %u\n"
+                "  Column name: %s\n"
+                "  Non-null rows: %u\n"
+                "  Null rows: %u\n"
+                "  Table rows: %u\n",
+                i,
+                column->name,
+                column->non_null_rows,
+                column->null_rows,
+                table->row_count
+            );
+
+            goto cleanup;
+        }
+    }
+    CHECK_RESIZE(serialize_table_metadata(&write, table));
+    CHECK_RESIZE((size_t) (write - expected) == size);
+    
+    bool closed = database_close(db);
+    
+    db = NULL;
+    CHECK_RESIZE(closed);
+    
+    db = database_open(pathname);
+    CHECK_RESIZE(db != NULL);
+    CHECK_RESIZE(db->table_count == 1);
+    
+    table = database_find_table(db, "table00");
+    CHECK_RESIZE(table && table->primary_index && table->primary_index->key);
+    CHECK_RESIZE(table->primary_index->root_page_num == index_root);
+    CHECK_RESIZE(strcmp(table->primary_index->name, "index00") == 0);
+    CHECK_RESIZE(table->primary_index->key->num_columns == 2);
+    CHECK_RESIZE(table->primary_index->key->column_index_array[0] == 0);
+    CHECK_RESIZE(table->primary_index->key->column_index_array[1] == 1);
+    CHECK_RESIZE(table->row_count == 10 && table->table_schema->num_columns == expected_columns);
+    
+    for (uint32_t i = 0; i < expected_columns; i++) {
+        CHECK_RESIZE(table->table_schema->columns[i]->null_rows == i % 4);
+        CHECK_RESIZE(table->table_schema->columns[i]->non_null_rows == 10 - i % 4);
+    }
+    
+    CHECK_RESIZE(serialized_table_metadata_size(table) == size);
+    
+    write = actual;
+    
+    CHECK_RESIZE(serialize_table_metadata(&write, table));
+    CHECK_RESIZE((size_t) (write - actual) == size && memcmp(expected, actual, size) == 0);
+    CHECK_RESIZE(get_table_metadata_chain(db, table->name, &root, &head, ids, &count));
+    CHECK_RESIZE(root == old_root && head != old_head && count == required);
+    
+    for (uint32_t i = 0; i < old_count; i++) 
+        CHECK_RESIZE(is_page_free(db->pager, old_ids[i]) == PAGE_IS_FREE);
+    
+    for (uint32_t i = 0; i < count; i++) 
+        CHECK_RESIZE(is_page_free(db->pager, ids[i]) == PAGE_NOT_FREE);
+
+    closed = database_close(db);
+    db = NULL;
+    CHECK_RESIZE(closed);
+
+    result = 0;
+cleanup:
+    free(expected);
+    free(actual);
+    if (db) database_free(db);
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+static int test_database_metadata_growth_after_reopen(void) { return run_database_metadata_resize_test(false); }
+static int test_database_metadata_shrink_after_reopen(void) { return run_database_metadata_resize_test(true); }
+#undef CHECK_RESIZE
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -918,6 +1154,7 @@ void generate_output(int result, int test_num, char *test_desc) {
 
 int main(int argc, char *argv[]) {
     int result;
+    int failed = 0;
 
     result = unlink("build/database_db1_1.db");
     if (result < 0) { if (errno != ENOENT) { return 1; } }
@@ -934,18 +1171,31 @@ int main(int argc, char *argv[]) {
 
     result = test_empty_database_open();
     generate_output(result, 0, "test_empty_database_open");
+    failed |= (result != 0);
     result = test_invalid_database_open();
     generate_output(result, 1, "test_invalid_database_open");
+    failed |= (result != 0);
     result = test_empty_database_close();
     generate_output(result, 2, "test_empty_database_close");
+    failed |= (result != 0);
     result = test_database_close();
     generate_output(result, 3, "test_database_close");
+    failed |= (result != 0);
     result = test_invalid_database_close();
     generate_output(result, 4, "test_invalid_database_close");
+    failed |= (result != 0);
     result = test_metadata_reconstruction_and_metadata_page_update();
     generate_output(result, 5, "test_metadata_reconstruction_and_metadata_page_update");
+    failed |= (result != 0);
     result = test_empty_database_reopen();
     generate_output(result, 6, "test_empty_database_reopen");
+    failed |= (result != 0);
+    result = test_database_metadata_growth_after_reopen();
+    generate_output(result, 7, "test_database_metadata_growth_after_reopen");
+    failed |= (result != 0);
+    result = test_database_metadata_shrink_after_reopen();
+    generate_output(result, 8, "test_database_metadata_shrink_after_reopen");
+    failed |= (result != 0);
     
-    return 0;
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

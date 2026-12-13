@@ -9,6 +9,7 @@
 #include "../../include/index.h"
 #include "../src/btree/btree_utils.h"
 #include "../../include/serialize.h"
+#include "../../include/schema.h"
 
 /* Superblock Page Validation. */
 bool validate_superblock_page(Pager *pager, PageZeroMetadata *page_zero_metadata) {
@@ -203,307 +204,70 @@ cleanup:
 
 /* Update metadata pages. Used in database_close(). */
 bool update_metadata_pages(Database *db) {
-    if (!db || !db->pager || !db->catalog || !db->tables) {
+    if (!db || !db->pager || !db->catalog || !db->tables || db->table_count > MAX_TABLES) {
         return false;
     }
 
-    CatalogMetadataPages visited = {0};
-    CatalogMetadataPages table_metadata = {0};
-    CatalogMetadataPages index_metadata = {0};
-    CatalogLookupResult lookup_result = {0};
+    for (uint32_t i = 0; i < db->table_count; i++) {
+        Table *table = db->tables[i];
 
-    // No tables at all => return true
-    uint32_t table_idx = 0;
-    for (; table_idx < db->table_count; table_idx++) {
-        if (!db->tables[table_idx]) {
+        if (!table) {
             continue;
         }
 
+        // Table Metadata
         CatalogRecordInfo record_info = {0};
-        memcpy(record_info.table_name, db->tables[table_idx]->name, 64);
+
+        memcpy(record_info.table_name, table->name, sizeof(record_info.table_name));
         record_info.type = CATALOG_TABLE;
-        memset(record_info.object_name, 0, 64);
-        record_info.object.table = db->tables[table_idx];
+        record_info.object.table = table;
 
-        CatalogLookupStatus lookup_status = catalog_lookup_record(db->catalog, &record_info, &lookup_result);
-        if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-            goto restore_old_metadata;
-        }
+        CatalogStatus status = catalog_refresh_record_metadata(db->catalog, &record_info);
 
-        if (lookup_result.num_records != 1) {
-            goto restore_old_metadata;
-        }
-        
-        record_info.root_page_num = lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
-        uint32_t metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
-        
-        // Visit all metadata pages
-        memset(&visited, 0, sizeof(visited));
-        if (!visit_metadata_pages(db->pager, metadata_page_num, &visited)) {
-            goto restore_old_metadata;
-        }
-
-        // Copy all of them and connect them together
-        uint32_t new_metadata_page_num = 0;
-        if (!copy_metadata_pages(db->pager, &visited, &new_metadata_page_num)) {
-            goto restore_old_metadata;
-        }
-
-        // Keep only the first in table_metadata to restore later
-        table_metadata.pages[table_metadata.num_pages] = db->pager->pages[new_metadata_page_num];
-        table_metadata.num_pages++;
-
-        CatalogStatus status = catalog_persist_metadata_pages(db->catalog, &record_info, metadata_page_num);
         if (status != CATALOG_SUCCESS) {
-            goto restore_old_metadata;
+            return false;
         }
 
-        if (!page_mark_dirty(db->pager->pages[metadata_page_num])) {
-            goto restore_old_metadata;
-        }
-        
-        if (db->tables[table_idx]->primary_index != NULL) {
+        // Primary Index Metadata
+        if (table->primary_index) {
+            memset(record_info.object_name, 0, sizeof(record_info.object_name));
 
+            memcpy(record_info.object_name, table->primary_index->name, sizeof(record_info.object_name));
             record_info.type = CATALOG_INDEX;
-            strncpy(record_info.object_name, db->tables[table_idx]->primary_index->name, 64);
-            record_info.object.index = db->tables[table_idx]->primary_index;
+            record_info.object.index = table->primary_index;
 
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
+            status = catalog_refresh_record_metadata(db->catalog, &record_info);
 
-            lookup_status = catalog_lookup_record(db->catalog, &record_info, &lookup_result);
-            if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-                goto restore_old_metadata;
-            }
-
-            if (lookup_result.num_records != 1) {
-                goto restore_old_metadata;
-            }
-
-            record_info.root_page_num = lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
-            metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
-
-            // Visit all metadata pages
-            memset(&visited, 0, sizeof(visited));
-            if (!visit_metadata_pages(db->pager, metadata_page_num, &visited)) {
-                goto restore_old_metadata;
-            }
-
-            // Copy all of them and connect them together
-            new_metadata_page_num = 0;
-            if (!copy_metadata_pages(db->pager, &visited, &new_metadata_page_num)) {
-                goto restore_old_metadata;
-            }
-
-            // Keep only the first in index_metadata to restore later
-            index_metadata.pages[index_metadata.num_pages] = db->pager->pages[new_metadata_page_num];
-            index_metadata.num_pages++;
-
-            status = catalog_persist_metadata_pages(db->catalog, &record_info, metadata_page_num);
             if (status != CATALOG_SUCCESS) {
-                goto restore_old_metadata;
+                return false;
             }
-
-            if (!page_mark_dirty(db->pager->pages[metadata_page_num])) {
-                goto restore_old_metadata;
-            }
-
         }
 
-        for (uint32_t j = 0; j < db->tables[table_idx]->total_secondary_indexes; j++) {
+        // Secondary Index Metadata
+        if (table->total_secondary_indexes > 0 && !table->secondary_indexes) {
+            return false;
+        }
 
-            if (!db->tables[table_idx]->secondary_indexes[j]) {
+        for (uint32_t j = 0; j < table->total_secondary_indexes; j++) {
+            Index *index = table->secondary_indexes[j];
+
+            if (!index) {
                 continue;
             }
 
-            memcpy(record_info.object_name, db->tables[table_idx]->secondary_indexes[j]->name, 64);
+            memset(record_info.object_name, 0, sizeof(record_info.object_name));
+
+            memcpy(record_info.object_name, index->name, sizeof(record_info.object_name));
             record_info.type = CATALOG_INDEX;
-            record_info.object.index = db->tables[table_idx]->secondary_indexes[j];
+            record_info.object.index = index;
 
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
+            status = catalog_refresh_record_metadata(db->catalog, &record_info);
 
-            lookup_status = catalog_lookup_record(db->catalog, &record_info, &lookup_result);
-            if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-                goto restore_old_metadata;
-            }
-
-            if (lookup_result.num_records != 1) {
-                goto restore_old_metadata;
-            }
-
-            record_info.root_page_num = lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
-            metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
-
-            // Visit all metadata pages
-            memset(&visited, 0, sizeof(visited));
-            if (!visit_metadata_pages(db->pager, metadata_page_num, &visited)) {
-                goto restore_old_metadata;
-            }
-
-            // Copy all of them and connect them together
-            new_metadata_page_num = 0;
-            if (!copy_metadata_pages(db->pager, &visited, &new_metadata_page_num)) {
-                goto restore_old_metadata;
-            }
-
-            // Keep only the first in index_metadata to restore later
-            index_metadata.pages[index_metadata.num_pages] = db->pager->pages[new_metadata_page_num];
-            index_metadata.num_pages++;
-
-            status = catalog_persist_metadata_pages(db->catalog, &record_info, metadata_page_num);
             if (status != CATALOG_SUCCESS) {
-                goto restore_old_metadata;
-            }
-
-            if (!page_mark_dirty(db->pager->pages[metadata_page_num])) {
-                goto restore_old_metadata;
+                return false;
             }
         }
-
-        catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
     }
-
-    if (lookup_result.records) {
-        if (lookup_result.records[0].cell) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-        }
-    }
-
-    // Free copies of all metadata pages
-    for (uint32_t j = 0; j < table_metadata.num_pages; j++) {
-        catalog_release_metadata_pages(db->catalog, table_metadata.pages[j]->page_num);
-        // Free as many as possible, don't check status
-    }
-
-    for (uint32_t j = 0; j < index_metadata.num_pages; j++) {
-        catalog_release_metadata_pages(db->catalog, index_metadata.pages[j]->page_num);
-        // Free as many as possible, don't check status
-    }
-
+    
     return true;
-
-restore_old_metadata:
-    catalog_lookup_result_free(&lookup_result,&db->catalog->spec);
-
-    uint32_t table_metadata_idx = 0;
-    uint32_t index_metadata_idx = 0;
-
-    for (uint32_t j = 0; j <= table_idx; j++) {
-        if (!db->tables[j]) {
-            continue;
-        }
-
-        if (!table_metadata.pages[table_metadata_idx]) {
-            return false;
-        }
-
-        CatalogRecordInfo record_info = {0};
-        memcpy(record_info.table_name, db->tables[j]->name, 64);
-        record_info.type = CATALOG_TABLE;
-        memset(record_info.object_name, 0, 64);
-        record_info.object.table = db->tables[j];
-
-        CatalogLookupResult lookup_result = {0};
-        CatalogLookupStatus lookup_status = catalog_lookup_record(db->catalog, &record_info, &lookup_result);
-        if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-            return false;
-        }
-
-        if (lookup_result.num_records != 1) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-            return false;
-        }
-
-        // Copy over new metadata page num which copies the original version of those metadata pages
-        // to restore old data
-        memcpy(
-            &lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num,
-            &table_metadata.pages[table_metadata_idx]->page_num,
-            sizeof(uint32_t)
-        );
-        table_metadata_idx++;
-
-        CatalogStatus status = catalog_replace_record(db->catalog, &record_info, lookup_result.records[0].cell);
-        if (status != CATALOG_SUCCESS) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-            return false;
-        }
-        
-        catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-
-        record_info.type = CATALOG_INDEX;
-        memcpy(record_info.object_name, db->tables[j]->primary_index->name, 64);
-        record_info.object.index = db->tables[j]->primary_index;
-
-        if (!index_metadata.pages[index_metadata_idx]) {
-            return false;
-        }
-
-        lookup_status = catalog_lookup_record(db->catalog, &record_info, &lookup_result);
-        if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-            return false;
-        }
-
-        if (lookup_result.num_records != 1) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-            return false;
-        }
-
-        memcpy(
-            &lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num,
-            &index_metadata.pages[index_metadata_idx]->page_num,
-            sizeof(uint32_t)
-        );
-        index_metadata_idx++;
-
-        status = catalog_replace_record(db->catalog, &record_info, lookup_result.records[0].cell);
-        if (status != CATALOG_SUCCESS) {
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-            return false;
-        }
-
-        catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-
-        for (uint32_t k = 0; k < db->tables[j]->total_secondary_indexes; k++) {
-            if (!db->tables[j]->secondary_indexes[k]) {
-                continue;
-            }
-
-            if (!index_metadata.pages[index_metadata_idx]) {
-                return false;
-            }
-
-            memcpy(record_info.object_name, db->tables[j]->secondary_indexes[k]->name, 64);
-            record_info.object.index = db->tables[j]->secondary_indexes[k];
-
-            lookup_status = catalog_lookup_record(db->catalog, &record_info, &lookup_result);
-            if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-                catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-                return false;
-            }
-
-            if (lookup_result.num_records != 1) {
-                catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-                return false;
-            }
-
-            memcpy(
-                &lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num,
-                &index_metadata.pages[index_metadata_idx]->page_num,
-                sizeof(uint32_t)
-            );
-            index_metadata_idx++;
-
-            status = catalog_replace_record(db->catalog, &record_info, lookup_result.records[0].cell);
-            if (status != CATALOG_SUCCESS) {
-                catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-                return false;
-            }
-
-            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
-        }
-    }
-
-    return false;
 }

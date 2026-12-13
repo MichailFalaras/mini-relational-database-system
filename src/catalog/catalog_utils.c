@@ -10,6 +10,7 @@
 #include "../../include/index.h"
 #include "../src/data_types/data_types_utils.h"
 #include "catalog_utils.h"
+#include "../pager/pager_utils.h"
 
 /* Create Catalog Key from CatalogRecordInfo.
  *
@@ -251,25 +252,53 @@ bool is_page_in_metadata_pages(CatalogMetadataPages *metadata_pages, uint32_t pa
     return false;
 }
 
-/* Visit a list of metadata pages and store them all in a CatalogMetadataPages struct. 
- *
- * (Infinite loops or out of bound page numbers are invalid and thrown away). */
+/* Calculate the number of metadata pages required. */
+bool get_required_metadata_pages(size_t serialized_size, uint32_t *num_pages) {
+    if (!serialized_size || !num_pages) {
+        return false;
+    }
+
+    size_t required = serialized_size / METADATA_PAGE_PAYLOAD_SIZE;
+
+    if (serialized_size % METADATA_PAGE_PAYLOAD_SIZE != 0) {
+        required++;
+    }
+
+    if (required >= MAX_PAGES) {
+        return false;
+    }
+
+    *num_pages = (uint32_t) required;
+    
+    return true;
+}
+
+/* Visit a list of metadata pages and store them in a CatalogMetadataPages struct. */
 bool visit_metadata_pages(Pager *pager, uint32_t metadata_page_num, CatalogMetadataPages *metadata_pages) {
     if (!pager || 
         !metadata_pages || metadata_pages->num_pages != 0 || 
-        !metadata_page_num || metadata_page_num >= pager->num_pages || metadata_page_num >= MAX_PAGES) {
+        !metadata_page_num || 
+        metadata_page_num >= pager->num_pages || 
+        metadata_page_num >= MAX_PAGES) {
         return false;
     }
 
     uint32_t page_num = metadata_page_num;
 
     while (page_num != 0) {
-        if (page_num == SUPERBLOCK_PAGE_NUM || page_num >= pager->num_pages ||
-            page_num >= MAX_PAGES || metadata_pages->num_pages >= MAX_PAGES) {
+        if (page_num >= pager->num_pages || 
+            page_num >= MAX_PAGES || 
+            metadata_pages->num_pages >= MAX_PAGES) {
             goto cleanup;
         }
 
+        // Detect cycles
         if (is_page_in_metadata_pages(metadata_pages, page_num)) {
+            goto cleanup;
+        }
+
+        // Reject released pages
+        if (is_page_free(pager, page_num) != PAGE_NOT_FREE) {
             goto cleanup;
         }
 
@@ -288,65 +317,7 @@ bool visit_metadata_pages(Pager *pager, uint32_t metadata_page_num, CatalogMetad
     return true;
 
 cleanup:
-    for (uint32_t i = 0; i < metadata_pages->num_pages; i++) {
-        metadata_pages->pages[i] = NULL;
-    }
-
-    metadata_pages->num_pages = 0;
-    return false;
-}
-
-/* Copy metadata pages and connect them together.
- * (Since copied pages are going to have different page numbers)
- *
- * Store them in CatalogMetadataPages struct. */
-bool copy_metadata_pages(Pager *pager, CatalogMetadataPages *metadata_pages, uint32_t *new_page_num) {
-    if (!pager || !metadata_pages
-        || !metadata_pages->num_pages || !new_page_num) {
-        return false;
-    }
-    CatalogMetadataPages copies = {0};
-
-    uint32_t current_page_idx = 0;
-    Page *copy = page_copy(pager, metadata_pages->pages[current_page_idx]->page_num);
-    if (!copy) {
-        return false;
-    }
-    copies.pages[copies.num_pages] = copy;
-    copies.num_pages++;
-
-    Page *prev = copy;
-    // uint8_t *prev_write = copy->page_data; 
-
-    *new_page_num = copy->page_num; // New metadata page number
-
-    current_page_idx++;
-    while (current_page_idx < metadata_pages->num_pages) {
-        copy = page_copy(pager, metadata_pages->pages[current_page_idx]->page_num);
-        if (!copy) {
-            goto copies_cleanup;
-        }
-
-        if (!set_next_metadata_page_num(prev, copy->page_num)) {
-            goto copies_cleanup;
-        }
-
-        prev = copy;
-        // prev_write = copy->page_data;
-        current_page_idx++;
-        
-        copies.pages[copies.num_pages] = copy;
-        copies.num_pages++;
-    }
-
-    return true;
-copies_cleanup:
-    for (uint32_t i = 0; i < copies.num_pages; i++) {
-        if (copies.pages[i]) {
-            pager_release_page(pager, copies.pages[i]->page_num);
-            // Free as many as possible
-        }
-    }
+    memset(metadata_pages, 0, sizeof(*metadata_pages));
 
     return false;
 }
@@ -462,53 +433,99 @@ bool btree_cell_contents_to_catalog_record_info(BTreeIndexSpec *spec, BTreeCellC
     return true;
 }
 
-/* Replace specific catalog cell/record with a new one. */
-CatalogStatus catalog_replace_record(const Catalog *catalog, CatalogRecordInfo *record_info, BTreeCellContents *cell) {
-    if (!catalog || !catalog->btree 
-        || !catalog->btree->pager || !catalog->btree->root_page_num
-        || !catalog->spec.schema || catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD
-        || catalog->spec.key_size != CATALOG_KEY_SIZE || !catalog->spec.is_unique 
-        || !catalog->spec.index_key || !catalog->spec.index_key->column_index_array
-        || !catalog->spec.index_key->num_columns || !catalog->spec.column_types) {
+/* Update a catalog record's payload without deleting it. */
+CatalogStatus catalog_update_record_payload(const Catalog *catalog, CatalogRecordInfo *record_info,
+    const CatalogPayload *new_payload) {
+    if (!catalog || !catalog->btree || !catalog->btree->pager || !record_info || !new_payload) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!cell || cell->type != BTREE_LEAF_NODE
-        || cell->num_keys != CATALOG_KEY_COUNT || !cell->keys
-        || !cell->keys[0] || !cell->keys[1] || !cell->keys[2]
-        || cell->keys[0]->type != CHAR || cell->keys[0]->value.char_val.n > 64
-        || !cell->keys[0]->value.char_val.string || cell->keys[0]->value.char_val.string[0] == '\0'
-        || cell->keys[1]->type != UNSIGNED_INTEGER || cell->keys[1]->value.uint32_val > 1
-        || cell->keys[2]->type != CHAR || cell->keys[2]->value.char_val.n > 64
-        || !cell->keys[2]->value.char_val.string
-        || cell->key_size != CATALOG_KEY_SIZE || cell->cell_size != CATALOG_CELL_SIZE
-        || !cell->BTreePayload.catalog || cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !cell->BTreePayload.catalog->root_page_num || !cell->BTreePayload.catalog->metadata_page_num
-        || (cell->BTreePayload.catalog->type == CATALOG_INDEX && !strcmp(cell->keys[2]->value.char_val.string, ""))) {
+    if (new_payload->type != record_info->type || 
+        !new_payload->root_page_num || !new_payload->metadata_page_num) {
         return CATALOG_INVALID_ARGUMENTS;
     }
+
+    Pager *pager = catalog->btree->pager;
+    BTreeIndexSpec *spec = (BTreeIndexSpec *) &catalog->spec;
 
     CatalogLookupResult lookup_result = {0};
+    CatalogStatus status = CATALOG_ERROR;
 
+    // Locate the existing catalog record
     CatalogLookupStatus lookup_status = catalog_lookup_record(catalog, record_info, &lookup_result);
 
     if (lookup_status != CATALOG_LOOKUP_SUCCESS) {
-        catalog_lookup_result_free(&lookup_result, &catalog->spec);
-        return CATALOG_ERROR;
+        status = catalog_lookup_to_catalog_status(lookup_status);
+        goto cleanup;
     }
 
-    CatalogStatus status = catalog_delete_record(catalog, lookup_result.records[0].cell);
-
-    if (status != CATALOG_SUCCESS) {
-        catalog_lookup_result_free(&lookup_result, &catalog->spec);
-        return status;
+    if (lookup_result.num_records != 1 || !lookup_result.records || !lookup_result.records[0].cell) {
+        goto cleanup;
     }
 
-    status = catalog_insert_record(catalog, cell);
+    CatalogRecord *record = &lookup_result.records[0];
 
-    catalog_lookup_result_free(&lookup_result, &catalog->spec);
+    BTreeCellContents *cell = record->cell;
+
+    // Validate the existing catalog cell
+    if (cell->type != BTREE_LEAF_NODE || 
+        cell->cell_size != CATALOG_CELL_SIZE || 
+        cell->key_size != CATALOG_KEY_SIZE || 
+        !cell->BTreePayload.catalog || 
+        cell->BTreePayload.catalog->type != new_payload->type) {
+        goto cleanup;
+    }
+
+    // Obtain the physical page containing the record
+    Page *page = pager_get_page(pager, record->page_num);
+
+    if (!page) {
+        goto cleanup;
+    }
+
+    BTreePage btree_page = {0};
+
+    if (btree_page_attach_load_validate(pager, &btree_page, page, spec) != BTREE_SUCCESS) {
+        goto cleanup;
+    }
+
+    if (btree_page.type != BTREE_LEAF_NODE || record->cell_index >= btree_page.cell_count) {
+        goto cleanup;
+    }
+
+    // Obtain the serialized cell's location
+    uint32_t cell_pointer = get_cell_pointer(page->page_data, record->cell_index);
+
+    uint16_t cell_offset = get_cell_offset(cell_pointer);
+    uint16_t cell_size = get_cell_size(cell_pointer);
+
+    if (cell_size != CATALOG_CELL_SIZE || (size_t) cell_offset + cell_size > PAGE_SIZE) {
+        goto cleanup;
+    }
+
+    // Modify the lookup result's private cell copy
+    *cell->BTreePayload.catalog = *new_payload;
+
+    // Prepare the replacement before changing the page
+    uint8_t buffer[CATALOG_CELL_SIZE] = {0};
+
+    if (!serialize_catalog_leaf_node(buffer, cell, spec)) {
+        goto cleanup;
+    }
+
+    // Overwrite the existing fixed-size cell
+    memcpy(page->page_data + cell_offset, buffer, CATALOG_CELL_SIZE);
+
+    page_mark_dirty(page);
+
+    status = CATALOG_SUCCESS;
+
+cleanup:
+    catalog_lookup_result_free(&lookup_result, spec);
+
     return status;
 }
+
 
 // Conversion from catalog lookup status to catalog status
 CatalogStatus catalog_lookup_to_catalog_status(CatalogLookupStatus status) {

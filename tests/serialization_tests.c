@@ -17,6 +17,7 @@
 #include "../include/btree.h"
 #include "../include/row.h"
 #include "../src/data_types/data_types_utils.h"
+#include "../src/serialize/serialize_utils.h"
 
 #define ASSERT(condition) { \
     if (!(condition)) { \
@@ -221,10 +222,12 @@ static int test_column_metadata() {
     ASSERT(buffer[64] == (uint8_t)VARCHAR);
     ASSERT(load_u32_le(buffer + 65) == 200);
 
-    uint8_t *read_offset = buffer;
-    Column *decoded = deserialize_column(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Column *decoded = deserialize_column(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(strcmp(decoded->name, "username") == 0);
     ASSERT(decoded->type == VARCHAR && decoded->type_args.length == 200);
     ASSERT(decoded->non_null_rows == 7 && decoded->null_rows == 3);
@@ -244,10 +247,12 @@ static int test_not_null_constraint() {
     ASSERT(buffer[64] == (uint8_t)NOT_NULL);
     ASSERT(load_u32_le(buffer + 65) == 3);
 
-    uint8_t *read_offset = buffer;
-    Constraint *decoded = deserialize_constraint(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Constraint *decoded = deserialize_constraint(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == NOT_NULL);
     ASSERT(decoded->constraint_data.not_null.column_ref == 3);
     constraint_free(decoded);
@@ -269,10 +274,12 @@ static int test_primary_key_constraint() {
     ASSERT(load_u32_le(buffer + 69) == 1);
     ASSERT(load_u32_le(buffer + 73) == 3);
 
-    uint8_t *read_offset = buffer;
-    Constraint *decoded = deserialize_constraint(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Constraint *decoded = deserialize_constraint(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == PRIMARY_KEY);
     ASSERT(decoded->constraint_data.primary_key.amount_columns == 2);
     ASSERT(decoded->constraint_data.primary_key.primary_key_columns[0] == 1);
@@ -299,10 +306,12 @@ static int test_schema_metadata() {
     ASSERT((size_t)(write_offset - buffer) == serialized_schema_size(&schema));
     ASSERT(load_u32_le(buffer) == 2);
 
-    uint8_t *read_offset = buffer;
-    Schema *decoded = deserialize_schema_metadata(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Schema *decoded = deserialize_schema_metadata(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->num_columns == 2 && decoded->num_constraints == 1);
     ASSERT(strcmp(decoded->columns[0]->name, "id") == 0);
     ASSERT(strcmp(decoded->columns[1]->name, "name") == 0);
@@ -325,10 +334,12 @@ static int test_literal_values() {
     ASSERT(load_i64_le(buffer + 2) == literal.value.numeric_val.val);
     ASSERT(load_u32_le(buffer + 10) == 3);
 
-    uint8_t *read_offset = buffer;
-    Value *decoded = deserialize_literal_value(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Value *decoded = deserialize_literal_value(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == NUMERIC && decoded->value.numeric_val.val == literal.value.numeric_val.val);
     ASSERT(decoded->value.numeric_val.scale == 3);
     value_free(decoded);
@@ -343,10 +354,12 @@ static int test_null_literal() {
     ASSERT(write_offset == buffer + 2);
     ASSERT(serialized_literal_value_size(&literal) == 2);
 
-    uint8_t *read_offset = buffer;
-    Value *decoded = deserialize_literal_value(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Value *decoded = deserialize_literal_value(&reader);
     ASSERT(decoded != NULL && decoded->null_val && decoded->type == INTEGER);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     value_free(decoded);
     return 0;
 }
@@ -364,10 +377,12 @@ static int test_column_expression() {
     ASSERT(load_i32_le(buffer + 65) == -1);
     ASSERT(load_i32_le(buffer + 69) == 7);
 
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL && decoded->type == EXPR_COLUMN_REF);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(strcmp(decoded->expression_data.column_value.column_name, "price") == 0);
     ASSERT(decoded->expression_data.column_value.column_index == -1);
     ASSERT(decoded->expression_data.column_value.relation_index == 7);
@@ -393,10 +408,12 @@ static int test_nested_expression() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_expression_node(&write_offset, &binary));
     ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&binary));
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL && decoded->type == EXPR_BINARY);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->expression_data.binary_expr.op == OP_LT);
     ASSERT(decoded->expression_data.binary_expr.left_operand->expression_data.literal_value.literal->value.int32_val == 11);
     ASSERT(decoded->expression_data.binary_expr.right_operand->expression_data.literal_value.literal->value.int32_val == 22);
@@ -446,10 +463,12 @@ static int test_unique_constraint() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_constraint(&write_offset, &constraint));
     ASSERT((size_t)(write_offset - buffer) == serialized_constraint_size(&constraint));
-    uint8_t *read_offset = buffer;
-    Constraint *decoded = deserialize_constraint(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Constraint *decoded = deserialize_constraint(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == UNIQUE);
     ASSERT(decoded->constraint_data.unique_cols.amount_columns == 2);
     ASSERT(decoded->constraint_data.unique_cols.column_refs[0] == 0);
@@ -473,10 +492,12 @@ static int test_foreign_key_constraint() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_constraint(&write_offset, &constraint));
     ASSERT((size_t)(write_offset - buffer) == serialized_constraint_size(&constraint));
-    uint8_t *read_offset = buffer;
-    Constraint *decoded = deserialize_constraint(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Constraint *decoded = deserialize_constraint(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == FOREIGN_KEY);
     ASSERT(decoded->constraint_data.foreign_key.amount_columns == 2);
     ASSERT(decoded->constraint_data.foreign_key.foreign_key_columns[1] == 2);
@@ -503,10 +524,12 @@ static int test_check_constraint() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_constraint(&write_offset, &constraint));
     ASSERT((size_t)(write_offset - buffer) == serialized_constraint_size(&constraint));
-    uint8_t *read_offset = buffer;
-    Constraint *decoded = deserialize_constraint(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Constraint *decoded = deserialize_constraint(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == CHECK);
     ASSERT(decoded->constraint_data.check.column_refs[0] == 0);
     ASSERT(decoded->constraint_data.check.constraint_expr->type == EXPR_LITERAL);
@@ -529,10 +552,12 @@ static int test_default_constraint() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_constraint(&write_offset, &constraint));
     ASSERT((size_t)(write_offset - buffer) == serialized_constraint_size(&constraint));
-    uint8_t *read_offset = buffer;
-    Constraint *decoded = deserialize_constraint(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    Constraint *decoded = deserialize_constraint(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == DEFAULT);
     ASSERT(decoded->constraint_data.default_value.column_ref == 2);
     ASSERT(decoded->constraint_data.default_value.default_expr->expression_data.literal_value.literal->value.int32_val == 100);
@@ -563,10 +588,12 @@ static int test_supported_literals() {
         ASSERT(serialize_literal_value(&write_offset, &values[i]));
         ASSERT((size_t)(write_offset - buffer) == serialized_literal_value_size(&values[i]));
 
-        uint8_t *read_offset = buffer;
-        Value *decoded = deserialize_literal_value(&read_offset);
+        EncodingByteReader reader = {0};
+        ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+        Value *decoded = deserialize_literal_value(&reader);
         ASSERT(decoded != NULL);
-        ASSERT(read_offset == write_offset);
+        ASSERT(reader.src == write_offset);
+        ASSERT(reader.remaining == 0);
         ASSERT(decoded->type == values[i].type);
 
         switch (values[i].type) {
@@ -595,6 +622,7 @@ static int test_index_metadata() {
     uint32_t root_page_num = 0;
     uint32_t metadata_page_num = 0;
     ASSERT(pager_allocate_page(pager, &root_page_num));
+    ASSERT(pager_get_page(pager, root_page_num) != NULL);
     ASSERT(pager_allocate_page(pager, &metadata_page_num));
     Page *page = pager_get_page(pager, metadata_page_num);
     ASSERT(page != NULL);
@@ -609,13 +637,24 @@ static int test_index_metadata() {
 
     Value name_value = {.type = CHAR};
     name_value.value.char_val.string = "idx_users";
-    Value *keys[] = {&name_value, &name_value, &name_value};
+    Value table_value = {.type = CHAR};
+    table_value.value.char_val.string = "users";
+    Value type_value = {.type = UNSIGNED_INTEGER};
+    type_value.value.uint32_val = CATALOG_INDEX;
+    Value *keys[] = {&table_value, &type_value, &name_value};
     CatalogPayload payload = {.type = CATALOG_INDEX, .root_page_num = root_page_num, .metadata_page_num = metadata_page_num};
     BTreeCellContents catalog_cell = {0};
+    catalog_cell.type = BTREE_LEAF_NODE;
+    catalog_cell.num_keys = CATALOG_KEY_COUNT;
     catalog_cell.keys = keys;
     catalog_cell.BTreePayload.catalog = &payload;
     Index *decoded = NULL;
-    ASSERT(deserialize_index_metadata(pager, &catalog_cell, &decoded));
+    const uint8_t *metadata = page->page_data + sizeof(uint32_t);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, metadata, (size_t)(write_offset - metadata)));
+    ASSERT(deserialize_index_metadata(&reader, &catalog_cell, &decoded));
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded != NULL);
     ASSERT(strcmp(decoded->name, "idx_users") == 0);
     ASSERT(decoded->type == PRIMARY_INDEX && decoded->is_unique);
@@ -624,6 +663,17 @@ static int test_index_metadata() {
     ASSERT(decoded->key->column_index_array[0] == 0);
     ASSERT(decoded->key->column_index_array[1] == 2);
     index_free(decoded);
+    decoded = NULL;
+    size_t metadata_size = (size_t)(write_offset - metadata);
+    for (size_t n = 0; n < metadata_size; n++) {
+        ASSERT(encoding_reader_init(&reader, metadata, n));
+        bool ok = deserialize_index_metadata(&reader, &catalog_cell, &decoded);
+        if (ok || decoded) {
+            if (decoded) index_free(decoded);
+            ASSERT(false);
+        }
+        ASSERT(reader.remaining <= n);
+    }
     ASSERT(pager_close(pager));
     remove(pathname);
     return 0;
@@ -637,11 +687,12 @@ static int test_table_metadata() {
     uint32_t root_page_num = 0;
     uint32_t metadata_page_num = 0;
     ASSERT(pager_allocate_page(pager, &root_page_num));
+    ASSERT(pager_get_page(pager, root_page_num) != NULL);
     ASSERT(pager_allocate_page(pager, &metadata_page_num));
     Page *page = pager_get_page(pager, metadata_page_num);
     ASSERT(page != NULL);
 
-    Column col = {.type = INTEGER, .serialized_size = sizeof(int32_t)};
+    Column col = {.type = INTEGER, .serialized_size = sizeof(int32_t), .non_null_rows = 8, .null_rows = 0};
     strcpy(col.name, "id");
     Column *columns[] = {&col};
     Schema schema = {.num_columns = 1, .columns = columns};
@@ -653,20 +704,52 @@ static int test_table_metadata() {
 
     Value name_value = {.type = CHAR};
     name_value.value.char_val.string = "users";
-    Value *keys[] = {&name_value};
+    Value type_value = {.type = UNSIGNED_INTEGER};
+    type_value.value.uint32_val = CATALOG_TABLE;
+    Value object_value = {.type = CHAR};
+    object_value.value.char_val.string = "";
+    Value *keys[] = {&name_value, &type_value, &object_value};
     CatalogPayload payload = {.type = CATALOG_TABLE, .root_page_num = root_page_num, .metadata_page_num = metadata_page_num};
     BTreeCellContents catalog_cell = {0};
+    catalog_cell.type = BTREE_LEAF_NODE;
+    catalog_cell.num_keys = CATALOG_KEY_COUNT;
     catalog_cell.keys = keys;
     catalog_cell.BTreePayload.catalog = &payload;
     Table *decoded = NULL;
-    ASSERT(deserialize_table_metadata(pager, &catalog_cell, &decoded));
+    const uint8_t *metadata = page->page_data + sizeof(uint32_t);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, metadata, (size_t)(write_offset - metadata)));
+    ASSERT(deserialize_table_metadata(&reader, &catalog_cell, &decoded));
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded != NULL);
     ASSERT(strcmp(decoded->name, "users") == 0);
     ASSERT(decoded->is_materialized && decoded->row_count == 8);
     ASSERT(decoded->table_schema->num_columns == 1);
     ASSERT(strcmp(decoded->table_schema->columns[0]->name, "id") == 0);
     ASSERT(decoded->table_schema->columns[0]->type == INTEGER);
+    ASSERT(decoded->table_schema->columns[0]->non_null_rows == 8);
+    ASSERT(decoded->table_schema->columns[0]->null_rows == 0);
     table_free(decoded);
+    decoded = NULL;
+    size_t metadata_size = (size_t)(write_offset - metadata);
+    for (size_t n = 0; n < metadata_size; n++) {
+        ASSERT(encoding_reader_init(&reader, metadata, n));
+        bool ok = deserialize_table_metadata(&reader, &catalog_cell, &decoded);
+        if (ok || decoded) {
+            if (decoded) table_free(decoded);
+            ASSERT(false);
+        }
+        ASSERT(reader.remaining <= n);
+    }
+    /* Reject inconsistent persisted column statistics without weakening validation. */
+    // The final column counters precede the four-byte constraint count.
+    // Corrupt the encoded non-null count directly, not the in-memory fixture.
+    store_u32_le(page->page_data + sizeof(uint32_t) + metadata_size
+        - 3 * sizeof(uint32_t), 7);
+    ASSERT(encoding_reader_init(&reader, metadata, metadata_size));
+    ASSERT(!deserialize_table_metadata(&reader, &catalog_cell, &decoded));
+    ASSERT(decoded == NULL);
     ASSERT(pager_close(pager));
     remove(pathname);
     return 0;
@@ -802,10 +885,12 @@ static int test_in_expression() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_expression_node(&write_offset, &expression));
     ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&expression));
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == EXPR_IN);
     ASSERT(decoded->expression_data.in_expr.option_count == 2);
     ASSERT(decoded->expression_data.in_expr.set_options[0]->expression_data.literal_value.literal->value.int32_val == 3);
@@ -836,10 +921,12 @@ static int test_between_expression() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_expression_node(&write_offset, &expression));
     ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&expression));
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == EXPR_BETWEEN);
     ASSERT(decoded->expression_data.between_expr.operand->expression_data.literal_value.literal->value.int32_val == 9);
     ASSERT(decoded->expression_data.between_expr.lower->expression_data.literal_value.literal->value.int32_val == 5);
@@ -864,10 +951,12 @@ static int test_is_null_expressions() {
         uint8_t *write_offset = buffer;
         ASSERT(serialize_expression_node(&write_offset, &expression));
         ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&expression));
-        uint8_t *read_offset = buffer;
-        ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+        EncodingByteReader reader = {0};
+        ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+        ExpressionNode *decoded = deserialize_expression_node(&reader);
         ASSERT(decoded != NULL);
-        ASSERT(read_offset == write_offset);
+        ASSERT(reader.src == write_offset);
+        ASSERT(reader.remaining == 0);
         ASSERT(decoded->type == types[i]);
         ExpressionNode *decoded_operand = types[i] == EXPR_IS_NULL
             ? decoded->expression_data.is_null_expr.operand
@@ -886,10 +975,12 @@ static int test_table_reference_expression() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_expression_node(&write_offset, &expression));
     ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&expression));
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == EXPR_TABLE_REF);
     ASSERT(strcmp(decoded->expression_data.table_value.table_name, "orders") == 0);
     expression_node_free(decoded);
@@ -908,10 +999,12 @@ static int test_unary_expression() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_expression_node(&write_offset, &expression));
     ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&expression));
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == EXPR_UNARY);
     ASSERT(decoded->expression_data.unary_expr.op == OP_NOT);
     ASSERT(decoded->expression_data.unary_expr.operand->expression_data.literal_value.literal->value.bool_val);
@@ -932,10 +1025,12 @@ static int test_aggregate_expression() {
     uint8_t *write_offset = buffer;
     ASSERT(serialize_expression_node(&write_offset, &expression));
     ASSERT((size_t)(write_offset - buffer) == serialized_expression_node_size(&expression));
-    uint8_t *read_offset = buffer;
-    ExpressionNode *decoded = deserialize_expression_node(&read_offset);
+    EncodingByteReader reader = {0};
+    ASSERT(encoding_reader_init(&reader, buffer, (size_t)(write_offset - buffer)));
+    ExpressionNode *decoded = deserialize_expression_node(&reader);
     ASSERT(decoded != NULL);
-    ASSERT(read_offset == write_offset);
+    ASSERT(reader.src == write_offset);
+    ASSERT(reader.remaining == 0);
     ASSERT(decoded->type == EXPR_FUNCTIONS);
     ASSERT(decoded->expression_data.aggregate_func_expr.type == EXPR_AGGREGATE_SUM);
     ASSERT(!decoded->expression_data.aggregate_func_expr.wildcard);
@@ -1092,6 +1187,120 @@ static int test_invalid_serialized_sizes() {
     return 0;
 }
 
+/* ---------- Bounded Metadata Reader Regression Tests ---------- */
+
+static int test_encoding_reader_bounds(void) {
+    const uint8_t buffer[] = {0x0A, 0x0D, 0x1A, 0xFF, 0x42};
+    EncodingByteReader reader = {0};
+    uint32_t value = 0;
+    uint8_t last = 0;
+    uint16_t sentinel = 0xABCD;
+
+    ASSERT(!encoding_reader_init(NULL, buffer, sizeof(buffer)));
+    ASSERT(!encoding_reader_init(&reader, NULL, sizeof(buffer)));
+    ASSERT(encoding_reader_init(&reader, buffer, sizeof(buffer)));
+    ASSERT(encoding_reader_can_read_array(&reader, 0, sizeof(uint32_t)));
+    ASSERT(!encoding_reader_can_read_array(&reader, SIZE_MAX, sizeof(uint32_t)));
+    ASSERT(!encoding_reader_can_read_array(&reader, 1, 0));
+    ASSERT(encoding_reader_read_u32(&reader, &value));
+    ASSERT(value == UINT32_C(0xFF1A0D0A));
+    ASSERT(reader.src == buffer + 4 && reader.remaining == 1);
+    ASSERT(!encoding_reader_read_u16(&reader, &sentinel));
+    ASSERT(sentinel == 0xABCD);
+    ASSERT(reader.src == buffer + 4 && reader.remaining == 1);
+    ASSERT(encoding_reader_read_u8(&reader, &last) && last == 0x42);
+    ASSERT(reader.src == buffer + sizeof(buffer) && reader.remaining == 0);
+    ASSERT(!encoding_reader_read_u8(&reader, &last));
+    ASSERT(last == 0x42 && reader.remaining == 0);
+    return 0;
+}
+
+static int test_truncated_column_metadata(void) {
+    uint8_t buffer[128] = {0};
+    Column column = {.type = VARCHAR, .type_args = {.length = 20},
+        .non_null_rows = 7, .null_rows = 3};
+    strcpy(column.name, "username");
+    uint8_t *write_offset = buffer;
+    ASSERT(serialize_column(&write_offset, &column));
+    size_t size = (size_t)(write_offset - buffer);
+    for (size_t n = 0; n < size; n++) {
+        EncodingByteReader reader = {0};
+        ASSERT(encoding_reader_init(&reader, buffer, n));
+        Column *decoded = deserialize_column(&reader);
+        if (decoded) { free(decoded); ASSERT(false); }
+        ASSERT(reader.remaining <= n);
+    }
+    return 0;
+}
+
+static int test_truncated_schema_metadata(void) {
+    uint8_t buffer[512] = {0};
+    Column column = {.type = INTEGER};
+    strcpy(column.name, "id");
+    Column *columns[] = {&column};
+    Constraint constraint = {.type = NOT_NULL};
+    strcpy(constraint.constraint_name, "id_not_null");
+    Constraint *constraints[] = {&constraint};
+    Schema schema = {.columns = columns, .num_columns = 1,
+        .constraints = constraints, .num_constraints = 1};
+    uint8_t *write_offset = buffer;
+    ASSERT(serialize_schema_metadata(&write_offset, &schema));
+    size_t size = (size_t)(write_offset - buffer);
+    for (size_t n = 0; n < size; n++) {
+        EncodingByteReader reader = {0};
+        ASSERT(encoding_reader_init(&reader, buffer, n));
+        Schema *decoded = deserialize_schema_metadata(&reader);
+        if (decoded) { schema_free(decoded); ASSERT(false); }
+        ASSERT(reader.remaining <= n);
+    }
+    return 0;
+}
+
+static int test_truncated_literal_and_expression(void) {
+    uint8_t buffer[256] = {0};
+    Value literal = {.type = CHAR};
+    literal.value.char_val.n = 5;
+    literal.value.char_val.string = "hello";
+    uint8_t *write_offset = buffer;
+    ASSERT(serialize_literal_value(&write_offset, &literal));
+    for (size_t n = 0; n < (size_t)(write_offset - buffer); n++) {
+        EncodingByteReader reader = {0};
+        ASSERT(encoding_reader_init(&reader, buffer, n));
+        Value *decoded = deserialize_literal_value(&reader);
+        if (decoded) { value_free(decoded); ASSERT(false); }
+        ASSERT(reader.remaining <= n);
+    }
+    ExpressionNode operand = {.type = EXPR_LITERAL};
+    operand.expression_data.literal_value.literal = &literal;
+    ExpressionNode expression = {.type = EXPR_IS_NULL};
+    expression.expression_data.is_null_expr.operand = &operand;
+    write_offset = buffer;
+    ASSERT(serialize_expression_node(&write_offset, &expression));
+    for (size_t n = 0; n < (size_t)(write_offset - buffer); n++) {
+        EncodingByteReader reader = {0};
+        ASSERT(encoding_reader_init(&reader, buffer, n));
+        ExpressionNode *decoded = deserialize_expression_node(&reader);
+        if (decoded) { expression_node_free(decoded); ASSERT(false); }
+        ASSERT(reader.remaining <= n);
+    }
+    return 0;
+}
+
+static int test_invalid_metadata_counts(void) {
+    uint8_t buffer[8] = {0};
+    EncodingByteReader reader = {0};
+    store_u32_le(buffer, UINT32_MAX);
+    ASSERT(encoding_reader_init(&reader, buffer, sizeof(buffer)));
+    Schema *schema = deserialize_schema_metadata(&reader);
+    if (schema) { schema_free(schema); ASSERT(false); }
+    store_u32_le(buffer, 0);
+    store_u32_le(buffer + 4, UINT32_MAX);
+    ASSERT(encoding_reader_init(&reader, buffer, sizeof(buffer)));
+    schema = deserialize_schema_metadata(&reader);
+    if (schema) { schema_free(schema); ASSERT(false); }
+    return 0;
+}
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -1103,93 +1312,148 @@ void generate_output(int result, int test_num, char *test_desc) {
 
 int main(int argc, char *argv[]) {
     int result;
+    int failed = 0;
 
     result = test_integer_value();
     generate_output(result, 0, "test_integer_value");
+    failed |= (result != 0);
     result = test_unsigned_value();
     generate_output(result, 1, "test_unsigned_value");
+    failed |= (result != 0);
     result = test_numeric_value();
     generate_output(result, 2, "test_numeric_value");
+    failed |= (result != 0);
     result = test_floating_values();
     generate_output(result, 3, "test_floating_values");
+    failed |= (result != 0);
     result = test_string_values();
     generate_output(result, 4, "test_string_values");
+    failed |= (result != 0);
     result = test_date_timestamp_bool_values();
     generate_output(result, 5, "test_date_timestamp_bool_values");
+    failed |= (result != 0);
     result = test_null_value();
     generate_output(result, 6, "test_null_value");
+    failed |= (result != 0);
     result = test_null_bitmap();
     generate_output(result, 7, "test_null_bitmap");
+    failed |= (result != 0);
 
     result = test_column_metadata();
     generate_output(result, 8, "test_column_metadata");
+    failed |= (result != 0);
     result = test_not_null_constraint();
     generate_output(result, 9, "test_not_null_constraint");
+    failed |= (result != 0);
     result = test_primary_key_constraint();
     generate_output(result, 10, "test_primary_key_constraint");
+    failed |= (result != 0);
     result = test_schema_metadata();
     generate_output(result, 11, "test_schema_metadata");
+    failed |= (result != 0);
 
     result = test_literal_values();
     generate_output(result, 12, "test_literal_values");
+    failed |= (result != 0);
     result = test_null_literal();
     generate_output(result, 13, "test_null_literal");
+    failed |= (result != 0);
 
     result = test_column_expression();
     generate_output(result, 14, "test_column_expression");
+    failed |= (result != 0);
     result = test_nested_expression();
     generate_output(result, 15, "test_nested_expression");
+    failed |= (result != 0);
 
     result = test_page_zero_metadata();
     generate_output(result, 16, "test_page_zero_metadata");
+    failed |= (result != 0);
 
     result = test_unique_constraint();
     generate_output(result, 17, "test_unique_constraint");
+    failed |= (result != 0);
     result = test_foreign_key_constraint();
     generate_output(result, 18, "test_foreign_key_constraint");
+    failed |= (result != 0);
     result = test_check_constraint();
     generate_output(result, 19, "test_check_constraint");
+    failed |= (result != 0);
     result = test_default_constraint();
     generate_output(result, 20, "test_default_constraint");
+    failed |= (result != 0);
 
     result = test_supported_literals();
     generate_output(result, 21, "test_supported_literals");
+    failed |= (result != 0);
 
     result = test_index_metadata();
     generate_output(result, 22, "test_index_metadata");
+    failed |= (result != 0);
     result = test_table_metadata();
     generate_output(result, 23, "test_table_metadata");
+    failed |= (result != 0);
 
     result = test_internal_cell();
     generate_output(result, 24, "test_internal_cell");
+    failed |= (result != 0);
     result = test_row_leaf_cell();
     generate_output(result, 25, "test_row_leaf_cell");
+    failed |= (result != 0);
     result = test_catalog_leaf_cell();
     generate_output(result, 26, "test_catalog_leaf_cell");
+    failed |= (result != 0);
 
     result = test_in_expression();
     generate_output(result, 27, "test_in_expression");
+    failed |= (result != 0);
     result = test_between_expression();
     generate_output(result, 28, "test_between_expression");
+    failed |= (result != 0);
     result = test_is_null_expressions();
     generate_output(result, 29, "test_is_null_expressions");
+    failed |= (result != 0);
     result = test_table_reference_expression();
     generate_output(result, 30, "test_table_reference_expression");
+    failed |= (result != 0);
     result = test_unary_expression();
     generate_output(result, 31, "test_unary_expression");
+    failed |= (result != 0);
     result = test_aggregate_expression();
     generate_output(result, 32, "test_aggregate_expression");
+    failed |= (result != 0);
 
     result = test_fixed_metadata_sizes();
     generate_output(result, 33, "test_fixed_metadata_sizes");
+    failed |= (result != 0);
     result = test_constraint_sizes();
     generate_output(result, 34, "test_constraint_sizes");
+    failed |= (result != 0);
     result = test_literal_sizes();
     generate_output(result, 35, "test_literal_sizes");
+    failed |= (result != 0);
     result = test_expression_sizes();
     generate_output(result, 36, "test_expression_sizes");
+    failed |= (result != 0);
     result = test_invalid_serialized_sizes();
     generate_output(result, 37, "test_invalid_serialized_sizes");
+    failed |= (result != 0);
 
-    return 0;
+    result = test_encoding_reader_bounds();
+    generate_output(result, 38, "test_encoding_reader_bounds");
+    failed |= (result != 0);
+    result = test_truncated_column_metadata();
+    generate_output(result, 39, "test_truncated_column_metadata");
+    failed |= (result != 0);
+    result = test_truncated_schema_metadata();
+    generate_output(result, 40, "test_truncated_schema_metadata");
+    failed |= (result != 0);
+    result = test_truncated_literal_and_expression();
+    generate_output(result, 41, "test_truncated_literal_and_expression");
+    failed |= (result != 0);
+    result = test_invalid_metadata_counts();
+    generate_output(result, 42, "test_invalid_metadata_counts");
+    failed |= (result != 0);
+
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
