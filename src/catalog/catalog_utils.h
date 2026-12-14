@@ -18,6 +18,15 @@ typedef struct catalog_payload CatalogPayload;
 /* Create Catalog Key from CatalogRecordInfo. */
 bool create_catalog_key(CatalogRecordInfo *record_info, Value ***key);
 
+/* Validate the canonical key of a catalog record. */
+bool catalog_validate_record_key(const CatalogRecordInfo *record_info);
+
+/* Validate the canonical key of a catalog cell. */
+bool catalog_validate_cell_key(const BTreeCellContents *cell);
+
+/* Validate the structure and identity of a catalog leaf cell. */
+bool catalog_validate_leaf_cell(const BTreeCellContents *cell);
+
 /* Returns Table's/Index's serialized metadata size. */
 size_t get_catalog_payload_serialized_size(CatalogRecordInfo *record_info);
 

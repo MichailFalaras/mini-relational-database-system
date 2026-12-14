@@ -1,5 +1,5 @@
-#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../../include/catalog.h"
 #include "../../include/btree.h"
 #include "../../include/data_types.h"
@@ -159,9 +159,7 @@ CatalogStatus catalog_create_record(const Catalog *catalog, CatalogRecordInfo *r
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!record_info || record_info->type > CATALOG_INDEX
-        || record_info->table_name[0] == '\0' || !record_info->root_page_num
-        || (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+    if (!catalog_validate_record_key(record_info) || !record_info->root_page_num) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -230,9 +228,7 @@ CatalogStatus catalog_create_metadata_pages(const Catalog *catalog, CatalogRecor
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!record_info || record_info->type > CATALOG_INDEX
-        || record_info->table_name[0] == '\0' || !record_info->root_page_num
-        || (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+    if (!catalog_validate_record_key(record_info) || !record_info->root_page_num) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -319,9 +315,7 @@ CatalogStatus catalog_persist_metadata_pages(const Catalog *catalog, CatalogReco
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!record_info || record_info->type > CATALOG_INDEX
-        || record_info->table_name[0] == '\0' || !record_info->root_page_num
-        || (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+    if (!catalog_validate_record_key(record_info) || !record_info->root_page_num) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -428,9 +422,7 @@ CatalogStatus catalog_read_metadata_pages(const Catalog *catalog, BTreeCellConte
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!record_info || record_info->type > CATALOG_INDEX || record_info->table_name[0] == '\0' || 
-        !record_info->root_page_num || 
-        (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+    if (!catalog_validate_record_key(record_info) || !record_info->root_page_num) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -443,29 +435,13 @@ CatalogStatus catalog_read_metadata_pages(const Catalog *catalog, BTreeCellConte
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!catalog_cell || 
-        catalog_cell->type != BTREE_LEAF_NODE || catalog_cell->num_keys != CATALOG_KEY_COUNT || 
-        !catalog_cell->keys || !catalog_cell->keys[0] || !catalog_cell->keys[1] || !catalog_cell->keys[2]
-        || catalog_cell->keys[0]->type != CHAR || 
-        catalog_cell->keys[0]->value.char_val.n > 64 || 
-        !catalog_cell->keys[0]->value.char_val.string || 
-        catalog_cell->keys[0]->value.char_val.string[0] == '\0' || 
-        catalog_cell->keys[1]->type != UNSIGNED_INTEGER || 
-        catalog_cell->keys[1]->value.uint32_val > 1 || 
-        catalog_cell->keys[2]->type != CHAR || 
-        catalog_cell->keys[2]->value.char_val.n > 64 || 
-        !catalog_cell->keys[2]->value.char_val.string || 
-        catalog_cell->key_size != CATALOG_KEY_SIZE || catalog_cell->cell_size != CATALOG_CELL_SIZE || 
-        !catalog_cell->BTreePayload.catalog || 
-        catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX || 
-        !catalog_cell->BTreePayload.catalog->root_page_num || 
-        !catalog_cell->BTreePayload.catalog->metadata_page_num || 
-        (catalog_cell->BTreePayload.catalog->type == CATALOG_INDEX
-            && !strcmp(catalog_cell->keys[2]->value.char_val.string, ""))) {
+    if (!catalog_validate_leaf_cell(catalog_cell)) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (record_info->type != catalog_cell->BTreePayload.catalog->type) {
+    if (record_info->type != catalog_cell->BTreePayload.catalog->type ||
+        strcmp(record_info->table_name, catalog_cell->keys[0]->value.char_val.string) != 0 ||
+        strcmp(record_info->object_name, catalog_cell->keys[2]->value.char_val.string) != 0) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -679,18 +655,7 @@ CatalogStatus catalog_insert_record(const Catalog *catalog, BTreeCellContents *c
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!cell || cell->type != BTREE_LEAF_NODE
-        || cell->num_keys != CATALOG_KEY_COUNT || !cell->keys
-        || !cell->keys[0] || !cell->keys[1] || !cell->keys[2]
-        || cell->keys[0]->type != CHAR || cell->keys[0]->value.char_val.n > 64
-        || !cell->keys[0]->value.char_val.string || cell->keys[0]->value.char_val.string[0] == '\0'
-        || cell->keys[1]->type != UNSIGNED_INTEGER || cell->keys[1]->value.uint32_val > 1
-        || cell->keys[2]->type != CHAR || cell->keys[2]->value.char_val.n > 64
-        || !cell->keys[2]->value.char_val.string
-        || cell->key_size != CATALOG_KEY_SIZE || cell->cell_size != CATALOG_CELL_SIZE
-        || !cell->BTreePayload.catalog || cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !cell->BTreePayload.catalog->root_page_num || !cell->BTreePayload.catalog->metadata_page_num
-        || (cell->BTreePayload.catalog->type == CATALOG_INDEX && !strcmp(cell->keys[2]->value.char_val.string, ""))) {
+    if (!catalog_validate_leaf_cell(cell)) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -713,18 +678,7 @@ CatalogStatus catalog_delete_record(const Catalog *catalog, BTreeCellContents *c
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    if (!cell || cell->type != BTREE_LEAF_NODE
-        || cell->num_keys != CATALOG_KEY_COUNT || !cell->keys
-        || !cell->keys[0] || !cell->keys[1] || !cell->keys[2]
-        || cell->keys[0]->type != CHAR || cell->keys[0]->value.char_val.n > 64
-        || !cell->keys[0]->value.char_val.string || cell->keys[0]->value.char_val.string[0] == '\0'
-        || cell->keys[1]->type != UNSIGNED_INTEGER || cell->keys[1]->value.uint32_val > 1
-        || cell->keys[2]->type != CHAR || cell->keys[2]->value.char_val.n > 64
-        || !cell->keys[2]->value.char_val.string
-        || cell->key_size != CATALOG_KEY_SIZE || cell->cell_size != CATALOG_CELL_SIZE
-        || !cell->BTreePayload.catalog || cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !cell->BTreePayload.catalog->root_page_num || !cell->BTreePayload.catalog->metadata_page_num
-        || (cell->BTreePayload.catalog->type == CATALOG_INDEX && !strcmp(cell->keys[2]->value.char_val.string, ""))) {
+    if (!catalog_validate_leaf_cell(cell)) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -758,9 +712,7 @@ CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, CatalogRecordI
         return CATALOG_LOOKUP_INVALID_ARGUMENTS;
     }
 
-    if (!record_info || record_info->type > CATALOG_INDEX
-        || record_info->table_name[0] == '\0'
-        || (record_info->type == CATALOG_INDEX && record_info->object_name[0] == '\0')) {
+    if (!catalog_validate_record_key(record_info)) {
         return CATALOG_LOOKUP_INVALID_ARGUMENTS;
     }
 
@@ -803,7 +755,9 @@ CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, CatalogRecordI
     }
 
     // Catalog B+Tree is unique by default
-    if (search_entries.count != 1) {
+    if (search_entries.count != 1 || 
+        !search_entries.entries ||
+        !catalog_validate_leaf_cell(&search_entries.entries[0].cell)) {
         btree_search_entries_free(&search_entries, (BTreeIndexSpec *) &(catalog->spec));
         return CATALOG_LOOKUP_ERROR;
     }
@@ -831,7 +785,8 @@ CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, CatalogRecordI
 /* Replace specific catalog cell/record with a new one. */
 CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *record_info,
     uint32_t new_root_page_num) {
-    if (!catalog || !catalog->btree || !record_info || !new_root_page_num) {
+    if (!catalog || !catalog->btree ||
+        !catalog_validate_record_key(record_info) || !new_root_page_num) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -847,10 +802,9 @@ CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *r
         goto cleanup;
     }
 
-    if (lookup_result.num_records != 1 || 
-        !lookup_result.records || 
-        !lookup_result.records[0].cell || 
-        !lookup_result.records[0].cell->BTreePayload.catalog) {
+    if (lookup_result.num_records != 1 ||
+        !lookup_result.records ||
+        !catalog_validate_leaf_cell(lookup_result.records[0].cell)) {
         goto cleanup;
     }
 
@@ -871,7 +825,9 @@ cleanup:
 
 /* Refresh persisted metadata, resizing its chain if necessary. */
 CatalogStatus catalog_refresh_record_metadata(const Catalog *catalog, CatalogRecordInfo *record_info) {
-    if (!catalog || !catalog->btree || !catalog->btree->pager || !record_info) {
+    if (!catalog || !catalog->btree ||
+        !catalog->btree->pager ||
+        !catalog_validate_record_key(record_info)) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -893,11 +849,10 @@ CatalogStatus catalog_refresh_record_metadata(const Catalog *catalog, CatalogRec
 
     if (lookup_result.num_records != 1 ||
         !lookup_result.records ||
-        !lookup_result.records[0].cell ||
-        !lookup_result.records[0].cell->BTreePayload.catalog) {
+        !catalog_validate_leaf_cell(lookup_result.records[0].cell)) {
         goto cleanup;
     }
-
+    
     CatalogPayload old_payload = *lookup_result.records[0].cell->BTreePayload.catalog;
 
     uint32_t old_metadata_page_num = old_payload.metadata_page_num;

@@ -44,6 +44,22 @@ typedef struct catalog {
     BTreeIndexSpec spec; // Catalog-Specific BTreeIndexSpec
 } Catalog;
 
+/*
+ * Canonical System Catalog key:
+ *
+ * Table records:
+ *   (table_name, CATALOG_TABLE, "")
+ *
+ * Index records:
+ *   (table_name, CATALOG_INDEX, index_name)
+ *
+ * Key invariants:
+ * - table_name must not be empty.
+ * - object_name must be empty for CATALOG_TABLE.
+ * - object_name must not be empty for CATALOG_INDEX.
+ * - All key components must be non-NULL.
+ * - The key's object_type must match the CatalogPayload type.
+ */
 typedef struct catalog_record_info {
     char table_name[64];
     CatalogEntryType type;

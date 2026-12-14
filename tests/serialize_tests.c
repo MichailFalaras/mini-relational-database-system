@@ -646,6 +646,8 @@ static int test_index_metadata() {
     BTreeCellContents catalog_cell = {0};
     catalog_cell.type = BTREE_LEAF_NODE;
     catalog_cell.num_keys = CATALOG_KEY_COUNT;
+    catalog_cell.key_size = CATALOG_KEY_SIZE;
+    catalog_cell.cell_size = CATALOG_CELL_SIZE;
     catalog_cell.keys = keys;
     catalog_cell.BTreePayload.catalog = &payload;
     Index *decoded = NULL;
@@ -713,6 +715,8 @@ static int test_table_metadata() {
     BTreeCellContents catalog_cell = {0};
     catalog_cell.type = BTREE_LEAF_NODE;
     catalog_cell.num_keys = CATALOG_KEY_COUNT;
+    catalog_cell.key_size = CATALOG_KEY_SIZE;
+    catalog_cell.cell_size = CATALOG_CELL_SIZE;
     catalog_cell.keys = keys;
     catalog_cell.BTreePayload.catalog = &payload;
     Table *decoded = NULL;
@@ -825,38 +829,152 @@ static int test_row_leaf_cell() {
 }
 
 static int test_catalog_leaf_cell() {
-    uint8_t buffer[128] = {0};
-    Column column = {.type = INTEGER, .serialized_size = sizeof(int32_t)};
-    Column *columns[] = {&column};
-    Schema schema = {.num_columns = 1, .columns = columns};
-    uint32_t refs[] = {0};
-    IndexKey key = {.num_columns = 1, .column_index_array = refs};
-    BTreeIndexSpec spec = {.index_key = &key, .schema = &schema, .key_size = 5, .payload_type = BTREE_CATALOG_PAYLOAD};
-    Value value = {.type = INTEGER};
-    value.value.int32_val = 7;
-    Value *keys[] = {&value};
-    CatalogPayload payload = {.type = CATALOG_TABLE, .root_page_num = 21, .metadata_page_num = 22};
-    BTreeCellContents cell = {.type = BTREE_LEAF_NODE, .num_keys = 1, .keys = keys};
+    uint8_t buffer[CATALOG_CELL_SIZE] = {0};
+
+    // Catalog-specific pseudo-schema
+    Column table_name_column = {
+        .type = CHAR,
+        .type_args = {.length = 64},
+        .serialized_size = 64
+    };
+
+    Column object_type_column = {
+        .type = UNSIGNED_INTEGER,
+        .serialized_size = sizeof(uint32_t)
+    };
+
+    Column object_name_column = {
+        .type = CHAR,
+        .type_args = {.length = 64},
+        .serialized_size = 64
+    };
+
+    Column *columns[] = {
+        &table_name_column,
+        &object_type_column,
+        &object_name_column
+    };
+
+    Schema schema = {
+        .num_columns = CATALOG_KEY_COUNT,
+        .columns = columns
+    };
+
+    uint32_t refs[] = {0, 1, 2};
+
+    IndexKey key = {
+        .num_columns = CATALOG_KEY_COUNT,
+        .column_index_array = refs
+    };
+
+    DataType column_types[] = {
+        CHAR,
+        UNSIGNED_INTEGER,
+        CHAR
+    };
+
+    BTreeIndexSpec spec = {
+        .index_key = &key,
+        .schema = &schema,
+        .key_size = CATALOG_KEY_SIZE,
+        .payload_type = BTREE_CATALOG_PAYLOAD,
+        .column_types = column_types,
+        .is_unique = true
+    };
+
+    // Canonical table catalog key
+    Value table_value = {.type = CHAR};
+    table_value.value.char_val.n = 64;
+    table_value.value.char_val.string = "users";
+
+    Value type_value = {.type = UNSIGNED_INTEGER};
+    type_value.value.uint32_val = CATALOG_TABLE;
+
+    Value object_value = {.type = CHAR};
+    object_value.value.char_val.n = 64;
+    object_value.value.char_val.string = "";
+
+    Value *keys[] = {
+        &table_value,
+        &type_value,
+        &object_value
+    };
+
+    CatalogPayload payload = {
+        .type = CATALOG_TABLE,
+        .root_page_num = 21,
+        .metadata_page_num = 22
+    };
+
+    BTreeCellContents cell = {
+        .type = BTREE_LEAF_NODE,
+        .num_keys = CATALOG_KEY_COUNT,
+        .key_size = CATALOG_KEY_SIZE,
+        .cell_size = CATALOG_CELL_SIZE,
+        .keys = keys
+    };
+
     cell.BTreePayload.catalog = &payload;
+
     BTreePage page = {.type = BTREE_LEAF_NODE};
+
     Page physical = {0};
     page.page = &physical;
     page.data = buffer;
 
+    // Serialize catalog cell
     ASSERT(serialize_cell_contents(buffer, &page, &cell, &spec));
 
-    BTreeCellView view = {.payload_size = 9};
-    view.key.key_size = 5;
+    // Reconstruct catalog cell
+    BTreeCellView view = {
+        .payload_size = CATALOG_CELL_SIZE - CATALOG_KEY_SIZE
+    };
+
+    view.key.key_size = CATALOG_KEY_SIZE;
+
     BTreeCellContents decoded = {0};
 
-    ASSERT(deserialize_cell_contents(buffer, &page, &view, &decoded, &spec));
-    ASSERT(decoded.keys[0]->value.int32_val == 7);
+    ASSERT(deserialize_cell_contents(
+        buffer, &page, &view, &decoded, &spec
+    ));
+
+    // Validate reconstructed cell metadata
+    ASSERT(decoded.type == BTREE_LEAF_NODE);
+    ASSERT(decoded.num_keys == CATALOG_KEY_COUNT);
+    ASSERT(decoded.key_size == CATALOG_KEY_SIZE);
+    ASSERT(decoded.cell_size == CATALOG_CELL_SIZE);
+
+    // Validate reconstructed catalog key
+    ASSERT(decoded.keys != NULL);
+
+    ASSERT(decoded.keys[0] != NULL);
+    ASSERT(decoded.keys[0]->type == CHAR);
+    ASSERT(!decoded.keys[0]->null_val);
+    ASSERT(decoded.keys[0]->value.char_val.n == 64);
+    ASSERT(strcmp(decoded.keys[0]->value.char_val.string,
+                  "users") == 0);
+
+    ASSERT(decoded.keys[1] != NULL);
+    ASSERT(decoded.keys[1]->type == UNSIGNED_INTEGER);
+    ASSERT(!decoded.keys[1]->null_val);
+    ASSERT(decoded.keys[1]->value.uint32_val == CATALOG_TABLE);
+
+    ASSERT(decoded.keys[2] != NULL);
+    ASSERT(decoded.keys[2]->type == CHAR);
+    ASSERT(!decoded.keys[2]->null_val);
+    ASSERT(decoded.keys[2]->value.char_val.n == 64);
+    ASSERT(strcmp(decoded.keys[2]->value.char_val.string,
+                  "") == 0);
+
+    // Validate reconstructed catalog payload
+    ASSERT(decoded.BTreePayload.catalog != NULL);
     ASSERT(decoded.BTreePayload.catalog->type == CATALOG_TABLE);
     ASSERT(decoded.BTreePayload.catalog->root_page_num == 21);
     ASSERT(decoded.BTreePayload.catalog->metadata_page_num == 22);
 
     value_free_array(decoded.keys, decoded.num_keys);
     free(decoded.BTreePayload.catalog);
+
     return 0;
 }
 

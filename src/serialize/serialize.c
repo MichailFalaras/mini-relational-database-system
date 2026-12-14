@@ -15,6 +15,8 @@
 #include "../../include/constraints.h"
 #include "../../include/expressions.h"
 #include "../../include/encoding.h"
+#include "../catalog/catalog_utils.h"
+
 
 /* Serialize/Deserialize cell contents type agnostic functions. */
 bool serialize_cell_contents(uint8_t *write_offset, BTreePage *btree_page, BTreeCellContents *cell, BTreeIndexSpec *spec) {
@@ -600,29 +602,22 @@ Value *deserialize_value_data(Column *column, bool is_null, void *offset) {
 
 /* Serialize/Deserialize Catalog Leaf Cell. */
 bool serialize_catalog_leaf_node(uint8_t *write_offset, BTreeCellContents *cell, BTreeIndexSpec *spec) {
-    if (!write_offset || !cell || !spec) {
-        printf("serialize_catalog_leaf_node: Invalid input data.\n");
+    if (!write_offset || !spec ||
+        spec->payload_type != BTREE_CATALOG_PAYLOAD ||
+        !catalog_validate_leaf_cell(cell)) {
         return false;
     }
 
-    // Validating catalog payload
     CatalogPayload *catalog = cell->BTreePayload.catalog;
-    if (!catalog) {
-        printf("serialize_catalog_leaf_node: Catalog payload is NULL.\n");
-        return false;
-    }
-    
+
     // Serialize the Catalog key
     if (!serialize_keys(&write_offset, cell, spec)) {
         return false;
     }
 
-    if (catalog->type != CATALOG_TABLE && catalog->type != CATALOG_INDEX) {
-        return false;
-    }
-
     // Serializing the Catalog payload
     uint8_t disk_type = catalog->type == CATALOG_TABLE ? 0 : 1;
+
     store_u8_le(write_offset, disk_type);
     write_offset += sizeof(uint8_t);
 
@@ -637,19 +632,22 @@ bool serialize_catalog_leaf_node(uint8_t *write_offset, BTreeCellContents *cell,
 
 bool deserialize_catalog_leaf_node(uint8_t *read_offset, BTreeCellView *cell_view, BTreeCellContents *cell,
     BTreeIndexSpec *spec) {
-    if (!read_offset || !cell_view || !cell || !spec || !spec->index_key) {
-        printf("deserialize_catalog_leaf_node: Invalid input data.\n");
+    if (!read_offset || !cell_view || !cell || !spec || !spec->index_key ||
+        spec->payload_type != BTREE_CATALOG_PAYLOAD ||
+        spec->index_key->num_columns != CATALOG_KEY_COUNT ||
+        cell_view->key.key_size != CATALOG_KEY_SIZE ||
+        cell_view->payload_size != CATALOG_CELL_SIZE - CATALOG_KEY_SIZE) {
         return false;
     }
 
     // Setting key metadata
+    cell->type = BTREE_LEAF_NODE;
     cell->key_size = cell_view->key.key_size;
     cell->num_keys = spec->index_key->num_columns;
     cell->cell_size = cell->key_size + cell_view->payload_size;
 
     cell->keys = (Value **) calloc(cell->num_keys, sizeof(Value *));
     if (!cell->keys) {
-        printf("deserialize_catalog_leaf_node: Catalog key array could not be allocated.\n");
         return false;
     }
 
@@ -662,8 +660,6 @@ bool deserialize_catalog_leaf_node(uint8_t *read_offset, BTreeCellView *cell_vie
     // Allocating the catalog payload structure
     CatalogPayload *catalog = (CatalogPayload *) calloc(1, sizeof(CatalogPayload));
     if (!catalog) {
-        printf("deserialize_catalog_leaf_node: Catalog payload could not be allocated.\n");
-
         value_free_array(cell->keys, cell->num_keys);
         cell->keys = NULL;
         return false;
@@ -681,16 +677,19 @@ bool deserialize_catalog_leaf_node(uint8_t *read_offset, BTreeCellView *cell_vie
     catalog->metadata_page_num = load_u32_le(read_offset);
     read_offset += sizeof(uint32_t);
 
-    if (catalog->type != CATALOG_TABLE && catalog->type != CATALOG_INDEX) {
-        printf("deserialize_catalog_leaf_node: Invalid catalog entry type.\n");
+    // Attach the reconstructed payload before validating the cell
+    cell->BTreePayload.catalog = catalog;
+
+    // Validate the reconstructed catalog record
+    if (!catalog_validate_leaf_cell(cell)) {
         free(catalog);
+        cell->BTreePayload.catalog = NULL;
 
         value_free_array(cell->keys, cell->num_keys);
         cell->keys = NULL;
+
         return false;
     }
-
-    cell->BTreePayload.catalog = catalog;
 
     return true;
 }
@@ -1149,18 +1148,9 @@ bool serialize_expression_node(uint8_t **write_offset, const ExpressionNode *exp
 
 bool deserialize_index_metadata(EncodingByteReader *reader, const BTreeCellContents *catalog_cell,
     Index **index) {
-    if (!reader || !reader->src || 
-        !catalog_cell || catalog_cell->type != BTREE_LEAF_NODE ||
-        !catalog_cell->BTreePayload.catalog ||
+    if (!reader || !reader->src ||
+        !catalog_validate_leaf_cell(catalog_cell) ||
         catalog_cell->BTreePayload.catalog->type != CATALOG_INDEX ||
-        !catalog_cell->BTreePayload.catalog->root_page_num ||
-        !catalog_cell->BTreePayload.catalog->metadata_page_num || 
-        !catalog_cell->keys ||
-        catalog_cell->num_keys != CATALOG_KEY_COUNT ||
-        !catalog_cell->keys[2] ||
-        catalog_cell->keys[2]->type != CHAR ||
-        catalog_cell->keys[2]->null_val ||
-        !catalog_cell->keys[2]->value.char_val.string || 
         !index || *index) {
         return false;
     }
@@ -1250,17 +1240,9 @@ cleanup:
 
 bool deserialize_table_metadata(EncodingByteReader *reader, const BTreeCellContents *catalog_cell,
     Table **table) {
-    if (!reader || !reader->src || 
-        !catalog_cell || catalog_cell->type != BTREE_LEAF_NODE || 
-        !catalog_cell->BTreePayload.catalog || 
-        catalog_cell->BTreePayload.catalog->type != CATALOG_TABLE || 
-        !catalog_cell->BTreePayload.catalog->root_page_num || 
-        !catalog_cell->BTreePayload.catalog->metadata_page_num || 
-        !catalog_cell->keys || catalog_cell->num_keys != CATALOG_KEY_COUNT || 
-        !catalog_cell->keys[0] || 
-        catalog_cell->keys[0]->type != CHAR || 
-        catalog_cell->keys[0]->null_val || 
-        !catalog_cell->keys[0]->value.char_val.string || 
+    if (!reader || !reader->src ||
+        !catalog_validate_leaf_cell(catalog_cell) ||
+        catalog_cell->BTreePayload.catalog->type != CATALOG_TABLE ||
         !table || *table) {
         return false;
     }
