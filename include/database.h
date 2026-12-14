@@ -28,17 +28,25 @@ typedef struct database {
 } Database;
 
 
-/* Opens existing database or initializes a new one 
-    
-   Persisted table metadata loading is deferred until System Catalog
-   serialization and deserialization are implemented.
-*/
+/* Open an existing Database or initialize a new one.
+ * For existing Databases, reconstruct the in-memory
+ * System Catalog, Table and Index metadata from disk.
+ * Returns NULL on failure. */
 extern Database *database_open(const char *pathname);
 
-/* Flushes and closes the Pager, frees all loaded Tables and destroys the Database */
+/* Persist current Database metadata, synchronize the
+ * System Catalog root, flush dirty pages and release
+ * all Database resources.
+ * Returns true if all closing operations succeed.
+ * A non-NULL Database pointer becomes invalid regardless
+ * of the returned status. */
 extern bool database_close(Database *db);
 
-/* Destroys a partially or fully-initialized Database while ingnoring close-status reporting */
+/* Release a partially or fully initialized Database.
+ * Does not explicitly persist in-memory Table and Index
+ * metadata or report closing errors.
+ * Dirty Pager pages may still be flushed.
+ * This function does not perform transaction rollback. */
 extern void database_free(Database *db);
 
 

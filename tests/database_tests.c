@@ -1143,6 +1143,303 @@ static int test_database_metadata_growth_after_reopen(void) { return run_databas
 static int test_database_metadata_shrink_after_reopen(void) { return run_database_metadata_resize_test(true); }
 #undef CHECK_RESIZE
 
+
+/* ---------- Catalog root synchronization and lifecycle tests ---------- */
+#define CHECK_ROOT(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #condition); \
+        goto cleanup; \
+    } \
+} while (0)
+
+static bool read_root_test_superblock(Pager *pager, PageZeroMetadata *metadata) {
+    Page *page = pager_get_page(pager, SUPERBLOCK_PAGE_NUM);
+    if (!page) return false;
+    uint8_t *read = page->page_data;
+    return deserialize_page_zero_metadata(&read, metadata);
+}
+
+static bool root_test_is_synchronized(Database *db) {
+    PageZeroMetadata metadata = {0};
+    return db && db->catalog && db->catalog->btree &&
+        read_root_test_superblock(db->pager, &metadata) &&
+        metadata.catalog_root == db->catalog->btree->root_page_num &&
+        is_page_free(db->pager, metadata.catalog_root) == PAGE_NOT_FREE;
+}
+
+/* Two catalog records per table force a root split with 15 tables,
+ * within the current MAX_TABLES and MAX_PAGES limits. Each table and
+ * its primary index share the same physical root reference. */
+#define ROOT_TEST_TABLES 15u
+
+static bool create_root_test_table(Database *db, uint32_t id) {
+    char table_name[64], index_name[64];
+    snprintf(table_name, sizeof(table_name), "table%02u", id);
+    snprintf(index_name, sizeof(index_name), "index%02u", id);
+    Table *table = create_mock_table(db->pager, table_name);
+    Index *index = NULL;
+    IndexKey *key = NULL;
+    BTreeCellContents cell = {0};
+    bool ok = false, registered = false;
+    if (!table) goto cleanup;
+    uint32_t refs[] = {0, 1};
+    key = index_key_create(refs, 2);
+    if (!key) goto cleanup;
+    index = index_create(index_name, PRIMARY_INDEX, key, db->pager, true);
+    if (!index || !table_append_index(table, index)) goto cleanup;
+    index = NULL; /* Owned by the table. */
+
+    CatalogRecordInfo info = {0};
+    strcpy(info.table_name, table_name);
+    info.type = CATALOG_TABLE;
+    info.root_page_num = table->primary_index->root_page_num;
+    info.object.table = table;
+    if (catalog_create_record(db->catalog, &info, &cell) != CATALOG_SUCCESS ||
+        catalog_insert_record(db->catalog, &cell) != CATALOG_SUCCESS ||
+        !root_test_is_synchronized(db)) goto cleanup;
+    btree_cell_contents_free(&cell, &db->catalog->spec);
+
+    info.type = CATALOG_INDEX;
+    strcpy(info.object_name, index_name);
+    info.object.index = table->primary_index;
+    if (catalog_create_record(db->catalog, &info, &cell) != CATALOG_SUCCESS ||
+        catalog_insert_record(db->catalog, &cell) != CATALOG_SUCCESS ||
+        !root_test_is_synchronized(db)) goto cleanup;
+    if (!database_add_table(db, table)) goto cleanup;
+    registered = true;
+    ok = true;
+cleanup:
+    btree_cell_contents_free(&cell, &db->catalog->spec);
+    if (key) index_key_free(key);
+    if (index) index_free(index);
+    if (table && !registered) table_free(table);
+    /* On failure, the caller discards the temporary database file. */
+    if (!ok) fprintf(stderr, "%s: setup/synchronization failed at table %u\n", __func__, id);
+    return ok;
+}
+
+static bool fill_root_test_database(Database *db) {
+    for (uint32_t i = 0; i < ROOT_TEST_TABLES; i++) {
+        if (!create_root_test_table(db, i)) return false;
+    }
+    return true;
+}
+
+static bool check_root_test_tables(Database *db, uint32_t count) {
+    if (db->table_count != count) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        char table_name[64], index_name[64];
+        snprintf(table_name, sizeof(table_name), "table%02u", i);
+        snprintf(index_name, sizeof(index_name), "index%02u", i);
+        Table *table = database_find_table(db, table_name);
+        if (!table || !table->table_schema || table->table_schema->num_columns != 3)
+            return false;
+        Index *index = table_find_index(table, index_name);
+        if (!index || index != table->primary_index || !index->key || index->key->num_columns != 2 ||
+            index->key->column_index_array[0] != 0 ||
+            index->key->column_index_array[1] != 1) return false;
+    }
+    CatalogLookupResult lookup = {0};
+    bool ok = catalog_scan(db->catalog, &lookup) == CATALOG_LOOKUP_SUCCESS &&
+        lookup.num_records == count * 2;
+    catalog_lookup_result_free(&lookup, &db->catalog->spec);
+    return ok;
+}
+
+static bool delete_root_test_record(Database *db, const char *table_name,
+                                    CatalogEntryType type, const char *object_name) {
+    CatalogRecordInfo info = {0};
+    CatalogLookupResult lookup = {0};
+    snprintf(info.table_name, sizeof(info.table_name), "%s", table_name);
+    snprintf(info.object_name, sizeof(info.object_name), "%s", object_name);
+    info.type = type;
+    bool ok = catalog_lookup_record(db->catalog, &info, &lookup) == CATALOG_LOOKUP_SUCCESS &&
+        lookup.num_records == 1 && lookup.records && lookup.records[0].cell;
+    if (ok) {
+        ok = catalog_delete_record(db->catalog, lookup.records[0].cell) == CATALOG_SUCCESS;
+    }
+    catalog_lookup_result_free(&lookup, &db->catalog->spec);
+    return ok && root_test_is_synchronized(db);
+}
+
+static int test_pager_set_catalog_root(void) {
+    const char *pathname = "build/database_root_pager.db";
+    Pager *pager = NULL;
+    Catalog *catalog = NULL;
+    int result = 1;
+    uint32_t root = UINT32_MAX, free_page = 0;
+    PageZeroMetadata before = {0}, after = {0};
+    CHECK_ROOT(unlink(pathname) == 0 || errno == ENOENT);
+    pager = pager_open(pathname);
+    CHECK_ROOT(pager != NULL);
+    catalog = catalog_create(pager, &root);
+    CHECK_ROOT(catalog != NULL);
+    CHECK_ROOT(pager_allocate_page(pager, &free_page));
+    CHECK_ROOT(pager_release_page(pager, free_page));
+    CHECK_ROOT(read_root_test_superblock(pager, &before));
+    CHECK_ROOT(before.catalog_root == UINT32_MAX); /* Not yet published. */
+    CHECK_ROOT(before.free_list_head == free_page);
+    CHECK_ROOT(pager_set_catalog_root(pager, root));
+    CHECK_ROOT(read_root_test_superblock(pager, &after));
+    CHECK_ROOT(after.catalog_root == root);
+    CHECK_ROOT(after.free_list_head == before.free_list_head);
+    CHECK_ROOT(after.version == before.version && after.page_size == before.page_size);
+    CHECK_ROOT(memcmp(after.magic, before.magic, sizeof(before.magic)) == 0);
+    Page *superblock = pager_get_page(pager, SUPERBLOCK_PAGE_NUM);
+    CHECK_ROOT(superblock != NULL);
+    CHECK_ROOT(pager_flush_page(pager, SUPERBLOCK_PAGE_NUM));
+    CHECK_ROOT(!superblock->is_dirty);
+    CHECK_ROOT(pager_set_catalog_root(pager, root)); /* Idempotent. */
+    CHECK_ROOT(!superblock->is_dirty);
+    CHECK_ROOT(!pager_set_catalog_root(NULL, root));
+    CHECK_ROOT(!pager_set_catalog_root(pager, SUPERBLOCK_PAGE_NUM));
+    CHECK_ROOT(!pager_set_catalog_root(pager, UINT32_MAX));
+    CHECK_ROOT(!pager_set_catalog_root(pager, pager->num_pages));
+    CHECK_ROOT(!pager_set_catalog_root(pager, free_page));
+    CHECK_ROOT(read_root_test_superblock(pager, &after));
+    CHECK_ROOT(after.catalog_root == root && after.free_list_head == before.free_list_head);
+    catalog_free(catalog); catalog = NULL;
+    bool closed = pager_close(pager); pager = NULL;
+    CHECK_ROOT(closed);
+    pager = pager_open(pathname);
+    CHECK_ROOT(pager != NULL && read_root_test_superblock(pager, &after));
+    CHECK_ROOT(after.catalog_root == root && after.free_list_head == before.free_list_head);
+    result = 0;
+cleanup:
+    if (catalog) catalog_free(catalog);
+    if (pager && !pager_close(pager)) result = 1;
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+static int test_database_catalog_root_split_persistence(void) {
+    const char *pathname = "build/database_root_split.db";
+    Database *db = NULL;
+    int result = 1;
+    CHECK_ROOT(unlink(pathname) == 0 || errno == ENOENT);
+    db = database_open(pathname);
+    CHECK_ROOT(root_test_is_synchronized(db));
+    uint32_t initial_root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(fill_root_test_database(db));
+    uint32_t root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(root != initial_root); /* Must actually split. */
+    CHECK_ROOT(root_test_is_synchronized(db)); /* Before close. */
+    CHECK_ROOT(check_root_test_tables(db, ROOT_TEST_TABLES));
+    for (uint32_t i = 0; i < 3; i++) {
+        bool closed = database_close(db); db = NULL;
+        CHECK_ROOT(closed);
+        db = database_open(pathname);
+        CHECK_ROOT(root_test_is_synchronized(db));
+        CHECK_ROOT(db->catalog->btree->root_page_num == root);
+        CHECK_ROOT(check_root_test_tables(db, ROOT_TEST_TABLES));
+    }
+    bool closed = database_close(db); db = NULL;
+    CHECK_ROOT(closed);
+    result = 0;
+cleanup:
+    if (db) database_free(db);
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+static int test_database_catalog_root_shrink_persistence(void) {
+    const char *pathname = "build/database_root_shrink.db";
+    Database *db = NULL;
+    int result = 1;
+    CHECK_ROOT(unlink(pathname) == 0 || errno == ENOENT);
+    db = database_open(pathname);
+    CHECK_ROOT(root_test_is_synchronized(db));
+    uint32_t initial_root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(fill_root_test_database(db));
+    uint32_t split_root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(split_root != initial_root);
+    uint32_t remaining = ROOT_TEST_TABLES;
+    /* Delete complete table/index pairs, preserving a consistent registry.
+     * Physical table/index pages are intentionally not dropped: this fixture
+     * isolates catalog deletion, and the temporary file is discarded. */
+    while (remaining > 1 && db->catalog->btree->root_page_num == split_root) {
+        char table_name[64], index_name[64];
+        snprintf(table_name, sizeof(table_name), "table%02u", remaining - 1);
+        snprintf(index_name, sizeof(index_name), "index%02u", remaining - 1);
+        CHECK_ROOT(delete_root_test_record(db, table_name, CATALOG_INDEX, index_name));
+        CHECK_ROOT(delete_root_test_record(db, table_name, CATALOG_TABLE, ""));
+        CHECK_ROOT(database_remove_table(db, table_name));
+        remaining--;
+    }
+    uint32_t root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(root != split_root); /* Must actually collapse. */
+    CHECK_ROOT(is_page_free(db->pager, split_root) == PAGE_IS_FREE);
+    CHECK_ROOT(root_test_is_synchronized(db));
+    CHECK_ROOT(check_root_test_tables(db, remaining));
+    bool closed = database_close(db); db = NULL;
+    CHECK_ROOT(closed);
+    db = database_open(pathname);
+    CHECK_ROOT(root_test_is_synchronized(db));
+    CHECK_ROOT(db->catalog->btree->root_page_num == root);
+    CHECK_ROOT(check_root_test_tables(db, remaining));
+    closed = database_close(db); db = NULL;
+    CHECK_ROOT(closed);
+    result = 0;
+cleanup:
+    if (db) database_free(db);
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+/* Deliberately stale the superblock to exercise the final close safeguard,
+ * independently of immediate synchronization in catalog_insert_record(). */
+static int test_database_close_resynchronizes_catalog_root(void) {
+    const char *pathname = "build/database_root_close_repair.db";
+    Database *db = NULL;
+    int result = 1;
+    CHECK_ROOT(unlink(pathname) == 0 || errno == ENOENT);
+    db = database_open(pathname);
+    CHECK_ROOT(root_test_is_synchronized(db));
+    uint32_t initial_root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(fill_root_test_database(db));
+    uint32_t root = db->catalog->btree->root_page_num;
+    CHECK_ROOT(root != initial_root);
+    /* The former root remains a live child page after splitting. */
+    CHECK_ROOT(pager_set_catalog_root(db->pager, initial_root));
+    CHECK_ROOT(!root_test_is_synchronized(db));
+    bool closed = database_close(db); db = NULL;
+    CHECK_ROOT(closed);
+    db = database_open(pathname);
+    CHECK_ROOT(root_test_is_synchronized(db));
+    CHECK_ROOT(db->catalog->btree->root_page_num == root);
+    CHECK_ROOT(check_root_test_tables(db, ROOT_TEST_TABLES));
+    closed = database_close(db); db = NULL;
+    CHECK_ROOT(closed);
+    result = 0;
+cleanup:
+    if (db) database_free(db);
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+static int test_database_free_partial_initialization(void) {
+    database_free(NULL);
+    Database *db = calloc(1, sizeof(*db));
+    if (!db) return 1;
+    database_free(db);
+    db = calloc(1, sizeof(*db));
+    if (!db) return 1;
+    db->tables = calloc(MAX_TABLES, sizeof(*db->tables));
+    if (!db->tables) { database_free(db); return 1; }
+    database_free(db);
+    return 0;
+}
+
+static int test_database_close_invalid_state(void) {
+    Database *db = calloc(1, sizeof(*db));
+    if (!db) return 1;
+    /* Non-NULL pointer is consumed even when closing fails. */
+    return database_close(db) ? 1 : 0;
+}
+
+#undef ROOT_TEST_TABLES
+#undef CHECK_ROOT
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -1197,5 +1494,24 @@ int main(int argc, char *argv[]) {
     generate_output(result, 8, "test_database_metadata_shrink_after_reopen");
     failed |= (result != 0);
     
+    result = test_pager_set_catalog_root();
+    generate_output(result, 9, "test_pager_set_catalog_root");
+    failed |= (result != 0);
+    result = test_database_catalog_root_split_persistence();
+    generate_output(result, 10, "test_database_catalog_root_split_persistence");
+    failed |= (result != 0);
+    result = test_database_catalog_root_shrink_persistence();
+    generate_output(result, 11, "test_database_catalog_root_shrink_persistence");
+    failed |= (result != 0);
+    result = test_database_close_resynchronizes_catalog_root();
+    generate_output(result, 12, "test_database_close_resynchronizes_catalog_root");
+    failed |= (result != 0);
+    result = test_database_free_partial_initialization();
+    generate_output(result, 13, "test_database_free_partial_initialization");
+    failed |= (result != 0);
+    result = test_database_close_invalid_state();
+    generate_output(result, 14, "test_database_close_invalid_state");
+    failed |= (result != 0);
+
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

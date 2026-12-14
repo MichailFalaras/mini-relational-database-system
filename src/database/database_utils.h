@@ -17,4 +17,13 @@ bool reconstruct_system_catalog(Database *db, CatalogLookupResult *lookup_result
 /* Update metadata pages. Used in database_close(). */
 bool update_metadata_pages(Database *db);
 
+/* Synchronize the System Catalog root with the Superblock. */
+bool database_sync_catalog_root(Database *db);
+
+/* Release all resources owned by the Database.
+ * Supports partially and fully initialized Databases.
+ * Does not explicitly persist in-memory Table or Catalog metadata.
+ * Returns the Pager closing status, if a Pager exists. */
+bool database_release(Database *db);
+
 #endif

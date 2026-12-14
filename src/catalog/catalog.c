@@ -646,12 +646,15 @@ void catalog_free(Catalog *catalog) {
  *
  * (NOTE: Non-atomic behavior) */
 CatalogStatus catalog_insert_record(const Catalog *catalog, BTreeCellContents *cell) {
-    if (!catalog || !catalog->btree 
-        || !catalog->btree->pager || !catalog->btree->root_page_num
-        || !catalog->spec.schema || catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD
-        || catalog->spec.key_size != CATALOG_KEY_SIZE || !catalog->spec.is_unique 
-        || !catalog->spec.index_key || !catalog->spec.index_key->column_index_array
-        || !catalog->spec.index_key->num_columns || !catalog->spec.column_types) {
+    if (!catalog || !catalog->btree || 
+        !catalog->btree->pager || !catalog->btree->root_page_num || 
+        !catalog->spec.schema || catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD || 
+        catalog->spec.key_size != CATALOG_KEY_SIZE || 
+        !catalog->spec.is_unique || 
+        !catalog->spec.index_key || 
+        !catalog->spec.index_key->column_index_array || 
+        !catalog->spec.index_key->num_columns || 
+        !catalog->spec.column_types) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -659,22 +662,41 @@ CatalogStatus catalog_insert_record(const Catalog *catalog, BTreeCellContents *c
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    BTreeInsertionResult insertion_res = {0};
-    BTreeStatus status = btree_insert(catalog->btree, cell, &insertion_res, (BTreeIndexSpec *) &(catalog->spec));
+    // Store the current root before insertion
+    uint32_t old_root_page_num = catalog->btree->root_page_num;
 
-    return btree_to_catalog_status(status);
+    BTreeInsertionResult insertion_res = {0};
+
+    BTreeStatus status = btree_insert(catalog->btree, cell, &insertion_res, (BTreeIndexSpec *) &catalog->spec);
+
+    if (status != BTREE_SUCCESS) {
+        return btree_to_catalog_status(status);
+    }
+
+    // Synchronize only if root splitting changed the root
+    if (old_root_page_num != catalog->btree->root_page_num) {
+        if (!pager_set_catalog_root(catalog->btree->pager, catalog->btree->root_page_num)) {
+            return CATALOG_ERROR;
+        }
+    }
+
+    return CATALOG_SUCCESS;
 }
 
 /* Delete record from System Catalog BTree.
  *
  * (NOTE: Non-atomic behavior) */
 CatalogStatus catalog_delete_record(const Catalog *catalog, BTreeCellContents *cell) {
-    if (!catalog || !catalog->btree 
-        || !catalog->btree->pager || !catalog->btree->root_page_num
-        || !catalog->spec.schema || catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD
-        || catalog->spec.key_size != CATALOG_KEY_SIZE || !catalog->spec.is_unique 
-        || !catalog->spec.index_key || !catalog->spec.index_key->column_index_array
-        || !catalog->spec.index_key->num_columns || !catalog->spec.column_types) {
+    if (!catalog || !catalog->btree ||  
+        !catalog->btree->pager ||  !catalog->btree->root_page_num || 
+        !catalog->spec.schema || 
+        catalog->spec.payload_type != BTREE_CATALOG_PAYLOAD || 
+        catalog->spec.key_size != CATALOG_KEY_SIZE || 
+        !catalog->spec.is_unique || 
+        !catalog->spec.index_key || 
+        !catalog->spec.index_key->column_index_array || 
+        !catalog->spec.index_key->num_columns || 
+        !catalog->spec.column_types) {
         return CATALOG_INVALID_ARGUMENTS;
     }
 
@@ -682,20 +704,35 @@ CatalogStatus catalog_delete_record(const Catalog *catalog, BTreeCellContents *c
         return CATALOG_INVALID_ARGUMENTS;
     }
 
-    // Store before deleting record
+    // Store metadata before deleting the record
     uint32_t metadata_page_num = cell->BTreePayload.catalog->metadata_page_num;
 
-    // Underflow handling will not occur since underflow checking operations are nested
-    // inside an if that checks BTree Payload Type
+    uint32_t old_root_page_num = catalog->btree->root_page_num;
+
     BTreeDeletionResult deletion_res = {0};
-    BTreeStatus btree_status = btree_delete(catalog->btree, cell, &deletion_res, (BTreeIndexSpec *) &(catalog->spec));
+
+    BTreeStatus btree_status = btree_delete(catalog->btree, cell, &deletion_res, (BTreeIndexSpec *) &catalog->spec);
+
     if (btree_status != BTREE_SUCCESS) {
         return btree_to_catalog_status(btree_status);
     }
 
+    bool synchronized = true;
+
+    // Synchronize if root collapsing changed the root
+    if (old_root_page_num != catalog->btree->root_page_num) {
+        synchronized = pager_set_catalog_root(catalog->btree->pager, catalog->btree->root_page_num);
+    }
+
+    // Release metadata belonging to the deleted record
     CatalogStatus status = catalog_release_metadata_pages(catalog, metadata_page_num);
+
     if (status != CATALOG_SUCCESS) {
         return status;
+    }
+
+    if (!synchronized) {
+        return CATALOG_ERROR;
     }
 
     return CATALOG_SUCCESS;
@@ -852,7 +889,7 @@ CatalogStatus catalog_refresh_record_metadata(const Catalog *catalog, CatalogRec
         !catalog_validate_leaf_cell(lookup_result.records[0].cell)) {
         goto cleanup;
     }
-    
+
     CatalogPayload old_payload = *lookup_result.records[0].cell->BTreePayload.catalog;
 
     uint32_t old_metadata_page_num = old_payload.metadata_page_num;

@@ -175,6 +175,62 @@ bool pager_initialize_new_database(Pager *pager) {
     return true;
 }
 
+/* Synchronize the System Catalog root in the Superblock.
+ *
+ * Preserves all unrelated Superblock metadata.
+ * Rejects invalid and released page numbers.
+ * Does not immediately flush the Superblock to disk. */
+bool pager_set_catalog_root(Pager *pager, uint32_t root_page_num) {
+    if (!pager ||
+        root_page_num == SUPERBLOCK_PAGE_NUM || root_page_num == UINT32_MAX ||
+        root_page_num >= MAX_PAGES || root_page_num >= pager->num_pages) {
+        return false;
+    }
+
+    // The System Catalog root must be an allocated page
+    if (is_page_free(pager, root_page_num) != PAGE_NOT_FREE) {
+        return false;
+    }
+
+    Page *superblock = pager_get_page(pager, SUPERBLOCK_PAGE_NUM);
+
+    if (!superblock) {
+        return false;
+    }
+
+    // Read the latest Superblock metadata
+    PageZeroMetadata metadata = {0};
+
+    uint8_t *read_offset = superblock->page_data;
+
+    if (!deserialize_page_zero_metadata(&read_offset, &metadata)) {
+        return false;
+    }
+
+    // Validate the Superblock format
+    if (memcmp(metadata.magic, DB_MAGIC_STRING, DB_MAGIC_STRING_LEN) != 0 ||
+        metadata.version != RDBMS_VERSION ||
+        metadata.page_size != PAGE_SIZE) {
+        return false;
+    }
+
+    // Avoid unnecessary writes
+    if (metadata.catalog_root == root_page_num) {
+        return true;
+    }
+
+    // Update only the System Catalog root reference
+    metadata.catalog_root = root_page_num;
+
+    uint8_t *write_offset = superblock->page_data;
+
+    if (!serialize_page_zero_metadata(&write_offset, &metadata)) {
+        return false;
+    }
+
+    return page_mark_dirty(superblock);
+}
+
 /* Close pager and flush all dirty pages back to the disk. */
 bool pager_close(Pager *pager) {
 

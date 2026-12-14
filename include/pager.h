@@ -32,6 +32,8 @@ extern bool pager_allocate_page(Pager *pager, uint32_t *out_page_num);
 
 extern bool pager_initialize_new_database(Pager *pager);
 
+extern bool pager_set_catalog_root(Pager *pager, uint32_t root_page_num);
+
 extern bool pager_close(Pager *pager);
 
 extern Page *pager_get_page(Pager *pager, uint32_t page_num);

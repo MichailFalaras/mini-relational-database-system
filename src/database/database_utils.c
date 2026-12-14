@@ -271,3 +271,59 @@ bool update_metadata_pages(Database *db) {
     
     return true;
 }
+
+/* Synchronize the System Catalog root with the Superblock. */
+bool database_sync_catalog_root(Database *db) {
+    if (!db || !db->pager || !db->catalog || !db->catalog->btree) {
+        return false;
+    }
+
+    if (db->catalog->btree->pager != db->pager) {
+        return false;
+    }
+
+    return pager_set_catalog_root(db->pager, db->catalog->btree->root_page_num);
+}
+
+/* Release all resources owned by the Database.
+ * Supports partially and fully initialized Databases.
+ * Does not explicitly persist in-memory Table or Catalog metadata.
+ * Returns the Pager closing status, if a Pager exists. */
+bool database_release(Database *db) {
+    if (!db) {
+        return false;
+    }
+
+    bool succeeded = true;
+
+    // Free Catalog metadata
+    if (db->catalog) {
+        catalog_free(db->catalog);
+        db->catalog = NULL;
+    }
+
+    // Free Table metadata and pointer array
+    if (db->tables) {
+        for (uint32_t i = 0; i < MAX_TABLES; i++) {
+            if (db->tables[i]) {
+                table_free(db->tables[i]);
+                db->tables[i] = NULL;
+            }
+        }
+
+        free(db->tables);
+        db->tables = NULL;
+    }
+
+    db->table_count = 0;
+
+    // Flush and close Pager
+    if (db->pager) {
+        succeeded = pager_close(db->pager);
+        db->pager = NULL;
+    }
+
+    free(db);
+
+    return succeeded;
+}
