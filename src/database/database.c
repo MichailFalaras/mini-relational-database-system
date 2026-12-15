@@ -15,17 +15,14 @@
 #include "../src/btree/btree_utils.h"
 #include "database_utils.h"
 
-/*
- * Open a database file or initialize a new one.
+/* Open an existing Database file or initialize a new one.
  *
- * Current lifecycle scope:
- *
- * - pager_open() creates a new database file when the pathname does not exist.
- * - pager_open() opens an existing database file when it already exists.
- * - The in-memory table registry starts empty.
- * - Loading persisted table metadata from the System Catalog is deferred
- *   until catalog serialization and deserialization are implemented.
- */
+ * - Open or initialize the Pager.
+ * - Validate the Superblock.
+ * - Initialize or load the System Catalog.
+ * - Synchronize the System Catalog root.
+ * - Reconstruct persisted Table and Index metadata.
+ * - Return the initialized Database. */
 Database *database_open(const char *pathname) {
     // Validate input name
     if (!pathname || pathname[0] == '\0') {
@@ -85,145 +82,81 @@ Database *database_open(const char *pathname) {
      *
      * If page_zero_metadata.catalog_root != UINT32_MAX, meaning its a pre-existing database:
      * Get system catalog root page in memory.*/
-    uint32_t old_catalog_root = page_zero_metadata.catalog_root;
     db->catalog = catalog_create(db->pager, &page_zero_metadata.catalog_root);
+
     if (!db->catalog) {
         database_free(db);
         return NULL;
     }
 
-    // If catalog root changed, persist changes onto Superblock page
-    if (old_catalog_root != db->catalog->btree->root_page_num) {
-        uint8_t *write_offset = db->pager->pages[SUPERBLOCK_PAGE_NUM]->page_data;
-
-        if (!serialize_page_zero_metadata(&write_offset, &page_zero_metadata)
-            || !page_mark_dirty(db->pager->pages[SUPERBLOCK_PAGE_NUM])) {
-            database_free(db);
-            return NULL;
-        }
+    if (!database_sync_catalog_root(db)) {
+        database_free(db);
+        return NULL;
     }
 
     /* Reconstruct System Catalog if database file length bigger than PAGE_SIZE. */
+    /* Reconstruct System Catalog if database file
+    * length is bigger than PAGE_SIZE. */
     if (db->pager->file_length > PAGE_SIZE) {
         CatalogLookupResult lookup_result = {0};
+
         CatalogLookupStatus status = catalog_scan(db->catalog, &lookup_result);
+
         if (status != CATALOG_LOOKUP_SUCCESS) {
             database_free(db);
             return NULL;
         }
 
-        // Reconstruct all Database metadata from System Catalog B+Tree.
         if (!reconstruct_system_catalog(db, &lookup_result)) {
-            for (uint32_t i = 0; i < lookup_result.num_records; i++) {
-                if (lookup_result.records[i].cell) {
-                    btree_cell_contents_free(lookup_result.records[i].cell, &db->catalog->spec);
-                }
-            }
-            free(lookup_result.records);
+            catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
             database_free(db);
             return NULL;
         }
 
-
-        for (uint32_t i = 0; i < lookup_result.num_records; i++) {
-            if (lookup_result.records[i].cell) {
-                btree_cell_contents_free(lookup_result.records[i].cell, &db->catalog->spec);
-            }
-        }
-        free(lookup_result.records);
+        catalog_lookup_result_free(&lookup_result, &db->catalog->spec);
     }
-    
+
     return db;
 }
 
-/* Close Database */
+/* Persist Database metadata, synchronize the System Catalog root,
+ * flush all dirty pages and release Database resources.
+ * The Database pointer becomes invalid regardless of the
+ * returned status, provided it was non-NULL. */
 bool database_close(Database *db) {
     if (!db) {
-        printf("database_close: Invalid input database.\n");
         return false;
     }
 
-    // Update all metadata pages with new data
-    bool database_close_succeeded = update_metadata_pages(db);
-    database_close_succeeded &= db->pager != NULL;
+    bool succeeded = true;
 
-    // Free Catalog metadata
-    if (db->catalog) {
-        Catalog *catalog = db->catalog;
-        db->catalog = NULL;
-
-        catalog_free(catalog);
-    }
-    
-    // Free Table metadata structures and pointer array
-    if (db->tables) {
-        for (uint32_t i = 0; i < MAX_TABLES; i++) {
-            if (!db->tables[i]) {
-                continue;
-            }
-
-            table_free(db->tables[i]);
-            db->tables[i] = NULL;
-        }
-
-        free(db->tables);
-        db->tables = NULL;
-    }
-    
-    db->table_count = 0;
-
-    // Attempt to close the (existing) pager and, by extension, free all Index pages in memory
-    if (db->pager) {
-        Pager *pager = db->pager;
-        db->pager = NULL;
-
-        database_close_succeeded &= pager_close(pager);
+    // Persist current Table and Index metadata
+    if (!update_metadata_pages(db)) {
+        succeeded = false;
     }
 
-    free(db);
-    return database_close_succeeded;
+    // Synchronize the current System Catalog root
+    if (!database_sync_catalog_root(db)) {
+        succeeded = false;
+    }
+
+    // Always release resources, even on persistence failure
+    if (!database_release(db)) {
+        succeeded = false;
+    }
+
+    return succeeded;
 }
 
-
-/* Deallocate Database metadata structure */
+/* Release Database resources without explicitly persisting
+ * in-memory metadata or reporting closing errors.
+ * Intended primarily for initialization and error cleanup. */
 void database_free(Database *db) {
     if (!db) {
         return;
     }
 
-    // Free Table metadata structures and pointer array
-    if (db->tables) {
-        for (uint32_t i = 0; i < MAX_TABLES; i++) {
-            if (!db->tables[i]) {
-                continue;
-            }
-
-            table_free(db->tables[i]);
-            db->tables[i] = NULL;
-        }
-
-        free(db->tables);
-        db->tables = NULL;
-    }
-
-    db->table_count = 0;
-
-    if (db->catalog) {
-        Catalog *catalog = db->catalog;
-        db->catalog = NULL;
-
-        catalog_free(catalog);
-    }
-
-    // Attempt to close the page and, by extension, free all Index pages in memory
-    if (db->pager) {
-        Pager *pager = db->pager;
-        db->pager = NULL;
-
-        (void) pager_close(pager);
-    }
-
-    free(db);
+    (void) database_release(db);
 }
 
 

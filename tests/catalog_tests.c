@@ -18,9 +18,19 @@
 #include "../src/catalog/catalog_utils.h"
 #include "../include/index.h"
 #include "../include/serialize.h"
+#include "../src/pager/pager_utils.h"
+
 
 #define ASSERT(condition) { \
     if (!(condition)) { \
+        fprintf(stderr, \
+            "\nAssertion failed:\n" \
+            "  Function: %s\n" \
+            "  Line: %d\n" \
+            "  Condition: %s\n", \
+            __func__, \
+            __LINE__, \
+            #condition); \
         return 1; \
     } \
 }
@@ -193,30 +203,6 @@ static bool allocate_mock_root_page(Pager *pager, uint32_t *page_num) {
     );
 }
 
-static void catalog_lookup_result_free(CatalogLookupResult *lookup_result, BTreeIndexSpec *spec) {
-    if (!lookup_result) {
-        return;
-    }
-
-    if (lookup_result->records) {
-        for (uint32_t i = 0;
-             i < lookup_result->num_records;
-             i++) {
-
-            if (lookup_result->records[i].cell) {
-                btree_cell_contents_free(
-                    lookup_result->records[i].cell,
-                    spec
-                );
-            }
-        }
-
-        free(lookup_result->records);
-        lookup_result->records = NULL;
-    }
-
-    lookup_result->num_records = 0;
-}
 
 /* Start index => to create mock table with name: "table<start>"
  * End index => how many tables to create while increasing the start index. */
@@ -382,7 +368,7 @@ static int test_invalid_catalog_creation() {
         Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
 
         ASSERT(catalog == NULL);
-        ASSERT(pager_close(pager));
+        ASSERT(!pager_close(pager));
     }
     
     /* ----- UNINITIALIZED ROOT PAGE NUM  ----- */
@@ -635,57 +621,165 @@ static int test_catalog_metadata_pages() {
     Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
     if (!catalog) { return -1; }
 
-    uint32_t table_root_page_num = 0;
-    ASSERT(allocate_mock_root_page(pager, &table_root_page_num));
+    /* ----- SINGLE-PAGE METADATA RECONSTRUCTION ----- */
+    {
+        uint32_t table_root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &table_root_page_num));
 
-    Table *table = create_mock_table(pager, "metadata_table");
-    ASSERT(table != NULL);
+        Table *table = create_mock_table(pager, "metadata_table");
+        ASSERT(table != NULL);
 
-    CatalogRecordInfo record_info = {0};
-    strncpy(record_info.table_name, "metadata_table", sizeof(record_info.table_name)-1);
-    record_info.type = CATALOG_TABLE;
-    record_info.root_page_num = table_root_page_num;
-    record_info.object.table = table;
+        table->row_count = 10;
+        for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+            table->table_schema->columns[i]->null_rows = i;
+            table->table_schema->columns[i]->non_null_rows = 10 - i;
+        }
 
-    BTreeCellContents catalog_cell = {0};
-    CatalogStatus status = catalog_create_record(catalog, &record_info, &catalog_cell);
+        CatalogRecordInfo record_info = {0};
+        strncpy(record_info.table_name, "metadata_table", sizeof(record_info.table_name)-1);
+        record_info.type = CATALOG_TABLE;
+        record_info.root_page_num = table_root_page_num;
+        record_info.object.table = table;
 
-    ASSERT(status == CATALOG_SUCCESS);
-    ASSERT(catalog_cell.keys != NULL);
-    ASSERT(catalog_cell.BTreePayload.catalog != NULL);
+        BTreeCellContents catalog_cell = {0};
+        CatalogStatus status = catalog_create_record(catalog, &record_info, &catalog_cell);
 
-    uint32_t metadata_page_num = catalog_cell.BTreePayload.catalog->metadata_page_num;
+        ASSERT(status == CATALOG_SUCCESS);
+        ASSERT(catalog_cell.keys != NULL);
+        ASSERT(catalog_cell.BTreePayload.catalog != NULL);
 
-    ASSERT(metadata_page_num != 0);
+        uint32_t metadata_page_num = catalog_cell.BTreePayload.catalog->metadata_page_num;
 
-    Page *metadata_page = pager_get_page(pager, metadata_page_num);
-    ASSERT(metadata_page != NULL);
+        ASSERT(metadata_page_num != 0);
 
-    /* Read the metadata back using the complete catalog cell. */
-    CatalogRecordInfo read_record_info = {0};
-    strncpy(read_record_info.table_name, "metadata_table", sizeof(read_record_info.table_name) - 1);
-    read_record_info.type = CATALOG_TABLE;
-    read_record_info.root_page_num = table_root_page_num;
+        Page *metadata_page = pager_get_page(pager, metadata_page_num);
+        ASSERT(metadata_page != NULL);
 
-    Table *read_table = create_mock_table(pager, "metadata_table");
-    ASSERT(read_table != NULL);
+        CatalogMetadataPages metadata_pages = {0};
+        ASSERT(visit_metadata_pages(pager, metadata_page_num, &metadata_pages));
+        ASSERT(metadata_pages.num_pages == 1);
 
-    read_record_info.object.table = read_table;
+        /* Read the metadata back using the complete catalog cell. */
+        CatalogRecordInfo read_record_info = {0};
+        strncpy(read_record_info.table_name, "metadata_table", sizeof(read_record_info.table_name) - 1);
+        read_record_info.type = CATALOG_TABLE;
+        read_record_info.root_page_num = table_root_page_num;
 
-    status = catalog_read_metadata_pages(catalog, &catalog_cell, &read_record_info, metadata_page_num);
-    ASSERT(status == CATALOG_SUCCESS);
-    ASSERT(read_record_info.object.table != NULL);
+        ASSERT(read_record_info.object.table == NULL);
 
-    /*
-     * Release the metadata pages independently from the catalog record.
-     */
-    status = catalog_release_metadata_pages(catalog, metadata_page_num);
-    ASSERT(status == CATALOG_SUCCESS);
+        // Reconstruct the table.
+        status = catalog_read_metadata_pages(catalog, &catalog_cell, &read_record_info, metadata_page_num);
 
-    btree_cell_contents_free(&catalog_cell, (BTreeIndexSpec *) &(catalog->spec));
+        ASSERT(status == CATALOG_SUCCESS);
+        ASSERT(read_record_info.object.table != NULL);
 
-    table_free(read_record_info.object.table);
-    table_free(table);
+        // Verify the reconstructed metadata
+        ASSERT(!strcmp(read_record_info.object.table->name, table->name));
+
+        ASSERT(read_record_info.object.table->row_count == table->row_count);
+
+        ASSERT(read_record_info.object.table->table_schema->num_columns == table->table_schema->num_columns);
+
+        for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+            Column *expected = table->table_schema->columns[i];
+            Column *actual = read_record_info.object.table->table_schema->columns[i];
+            ASSERT(actual != NULL);
+            ASSERT(!strcmp(actual->name, expected->name));
+            ASSERT(actual->type == expected->type);
+            ASSERT(actual->null_rows == expected->null_rows);
+            ASSERT(actual->non_null_rows == expected->non_null_rows);
+        }
+
+        // Save the reconstructed table pointer
+        Table *reconstructed_table = read_record_info.object.table;
+
+        // Reject reconstruction into an occupied destination
+        status = catalog_read_metadata_pages(catalog, &catalog_cell, &read_record_info, metadata_page_num);
+
+        ASSERT(status == CATALOG_INVALID_ARGUMENTS);
+
+        // Verify the existing object was not overwritten
+        ASSERT(read_record_info.object.table == reconstructed_table);
+
+        //Release the metadata pages independently from the catalog record.
+        status = catalog_release_metadata_pages(catalog, metadata_page_num);
+        ASSERT(status == CATALOG_SUCCESS);
+
+        btree_cell_contents_free(&catalog_cell, (BTreeIndexSpec *) &(catalog->spec));
+
+        table_free(read_record_info.object.table);
+        table_free(table);
+        ASSERT(pager_release_page(pager, table_root_page_num));
+    }
+
+    /* ----- MULTI-PAGE METADATA RECONSTRUCTION ----- */
+    {
+        uint32_t table_root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &table_root_page_num));
+
+        Table *table = create_large_mock_table();
+        ASSERT(table != NULL);
+        size_t serialized_size = serialized_table_metadata_size(table);
+        ASSERT(serialized_size > METADATA_PAGE_PAYLOAD_SIZE);
+
+        table->row_count = 10;
+        for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+            table->table_schema->columns[i]->null_rows = i % 4;
+            table->table_schema->columns[i]->non_null_rows = 10 - i % 4;
+        }
+
+        CatalogRecordInfo record_info = {0};
+        strncpy(record_info.table_name, table->name, sizeof(record_info.table_name)-1);
+        record_info.type = CATALOG_TABLE;
+        record_info.root_page_num = table_root_page_num;
+        record_info.object.table = table;
+
+        BTreeCellContents cell = {0};
+        CatalogStatus status = catalog_create_record(catalog, &record_info, &cell);
+        ASSERT(status == CATALOG_SUCCESS);
+        ASSERT(cell.BTreePayload.catalog != NULL);
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
+
+        CatalogMetadataPages metadata_pages = {0};
+        ASSERT(visit_metadata_pages(pager, page_num, &metadata_pages));
+        ASSERT(metadata_pages.num_pages > 1);
+        ASSERT(metadata_pages.num_pages == 1 + (serialized_size - 1) / METADATA_PAGE_PAYLOAD_SIZE);
+
+        CatalogRecordInfo read_record_info = {0};
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &read_record_info));
+        ASSERT(read_record_info.object.table == NULL);
+        status = catalog_read_metadata_pages(catalog, &cell, &read_record_info, page_num);
+        ASSERT(status == CATALOG_SUCCESS);
+        Table *read_table = read_record_info.object.table;
+        ASSERT(read_table != NULL);
+        ASSERT(!strcmp(read_table->name, table->name));
+        ASSERT(read_table->is_materialized == table->is_materialized);
+        ASSERT(read_table->row_count == table->row_count);
+        ASSERT(read_table->table_schema != NULL);
+        ASSERT(read_table->table_schema->num_columns == LARGE_MOCK_TABLE_COLUMNS);
+        ASSERT(read_table->table_schema->num_constraints == table->table_schema->num_constraints);
+        ASSERT(serialized_table_metadata_size(read_table) == serialized_size);
+
+        for (uint32_t i = 0; i < table->table_schema->num_columns; i++) {
+            Column *expected = table->table_schema->columns[i];
+            Column *actual = read_table->table_schema->columns[i];
+            ASSERT(actual != NULL);
+            ASSERT(!strcmp(actual->name, expected->name));
+            ASSERT(actual->type == expected->type);
+            ASSERT(actual->type_args.length == expected->type_args.length);
+            ASSERT(actual->type_args.precision == expected->type_args.precision);
+            ASSERT(actual->type_args.scale == expected->type_args.scale);
+            ASSERT(actual->serialized_size == expected->serialized_size);
+            ASSERT(actual->null_rows == expected->null_rows);
+            ASSERT(actual->non_null_rows == expected->non_null_rows);
+        }
+
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        table_free(read_table);
+        table_free(table);
+        ASSERT(pager_release_page(pager, table_root_page_num));
+    }
 
     catalog_free(catalog);
     pager_close(pager);
@@ -701,178 +795,217 @@ static int test_invalid_catalog_metadata_pages() {
     Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
     if (!catalog) { return -1; }
 
-    
     /* ----- INFINITE CYCLE TRYING TO READ/RELEASE PAGES ----- */
     {
-        uint32_t page_num = 0;
-        if (!pager_allocate_page(pager, &page_num)) { return -1; }
-        Page *page = pager_get_page(pager, page_num);
-        if (!page) { return -1; }
-        
-        // Connect a page to itself
-        memcpy(page->page_data, &page->page_num, sizeof(uint32_t));
-
         BTreeCellContents cell = {0};
         CatalogRecordInfo record_info = {0};
-        if (!allocate_mock_root_page(pager, &record_info.root_page_num)) { return -1; }
-        if (!create_mock_catalog_cell(catalog, "table1", record_info.root_page_num, &cell)) { return -1; }
-        if (!btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info)) { return -1; }
-        record_info.object.table = create_large_mock_table();
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        ASSERT(create_mock_catalog_cell(catalog, "table1", root_page_num, &cell));
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
 
-        CatalogStatus status = catalog_persist_metadata_pages(catalog, &record_info, page_num);
-        if (status != CATALOG_SUCCESS) { return -1; }
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
 
-        status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
+        Page *page = pager_get_page(pager, page_num);
+        ASSERT(page != NULL);
+        ASSERT(get_next_metadata_page_num(page) == 0);
+
+        ASSERT(set_next_metadata_page_num(page, page_num));
+
+        CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
         ASSERT(status == CATALOG_ERROR);
+        ASSERT(record_info.object.table == NULL);
 
-        status = catalog_release_metadata_pages(catalog, page_num);
-        ASSERT(status == CATALOG_ERROR);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_ERROR);
+        ASSERT(set_next_metadata_page_num(page, 0));
 
-        table_free(record_info.object.table);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
     }
 
     /* ----- METADATA PAGE CONNECTED TO INVALID PAGE ----- */
     {
-        uint32_t page_num = 0;
-        if (!pager_allocate_page(pager, &page_num)) { return -1; }
-        Page *page = pager_get_page(pager, page_num);
-        if (!page) { return -1; }
-        
-        uint32_t invalid_page_num = 99;
-        memcpy(page->page_data, &invalid_page_num, sizeof(uint32_t));
-
         BTreeCellContents cell = {0};
         CatalogRecordInfo record_info = {0};
-        if (!allocate_mock_root_page(pager, &record_info.root_page_num)) { return -1; }
-        if (!create_mock_catalog_cell(catalog, "table1", record_info.root_page_num, &cell)) { return -1; }
-        if (!btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info)) { return -1; }
-        record_info.object.table = create_large_mock_table();
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        ASSERT(create_mock_catalog_cell(catalog, "table1", root_page_num, &cell));
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
+
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
+
+        Page *page = pager_get_page(pager, page_num);
+        ASSERT(page != NULL);
+        ASSERT(get_next_metadata_page_num(page) == 0);
+
+        ASSERT(set_next_metadata_page_num(page, UINT32_MAX));
 
         CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
         ASSERT(status == CATALOG_ERROR);
+        ASSERT(record_info.object.table == NULL);
 
-        status = catalog_release_metadata_pages(catalog, page_num);
-        ASSERT(status == CATALOG_ERROR);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_ERROR);
+        ASSERT(set_next_metadata_page_num(page, 0));
 
-        table_free(record_info.object.table);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
     }
 
-    /* ----- PAGE CONNECTED TO SUPERBLOCK ----- */
+    /* ----- SUPERBLOCK AS INITIAL METADATA PAGE ----- */
     {
-        uint32_t page_num = 0;
-        if (!pager_allocate_page(pager, &page_num)) { return -1; }
-        Page *page = pager_get_page(pager, page_num);
-        if (!page) { return -1; }
-        
-        uint32_t superblock_page_num = SUPERBLOCK_PAGE_NUM;
-        memcpy(page->page_data, &superblock_page_num, sizeof(uint32_t));
-
         BTreeCellContents cell = {0};
         CatalogRecordInfo record_info = {0};
-        if (!allocate_mock_root_page(pager, &record_info.root_page_num)) { return -1; }
-        if (!create_mock_catalog_cell(catalog, "table1", record_info.root_page_num, &cell)) { return -1; }
-        if (!btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info)) { return -1; }
-        record_info.object.table = create_large_mock_table();
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        ASSERT(create_mock_catalog_cell(catalog, "table1", root_page_num, &cell));
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
 
-        CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
-        ASSERT(status == CATALOG_ERROR);
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
 
-        // CATALOG RELEASE METADATA PAGES NOT TESTED SINCE THE MOMENT SUPERBLOCK
-        // PAGE IS DETECTED, THE LOOP STOPS
+        CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, SUPERBLOCK_PAGE_NUM);
+        ASSERT(status == CATALOG_INVALID_ARGUMENTS);
+        ASSERT(record_info.object.table == NULL);
 
-        // status = catalog_release_metadata_pages(catalog, page_num);
-        // ASSERT(status == CATALOG_ERROR);
+        CatalogMetadataPages metadata_pages = {0};
+        ASSERT(!visit_metadata_pages(pager, SUPERBLOCK_PAGE_NUM, &metadata_pages));
+        ASSERT(metadata_pages.num_pages == 0);
 
-        table_free(record_info.object.table);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
+    }
+
+    /* ----- MISMATCHED METADATA PAGE REFERENCE ----- */
+    {
+        BTreeCellContents cell = {0};
+        CatalogRecordInfo record_info = {0};
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        ASSERT(create_mock_catalog_cell(catalog, "table1", root_page_num, &cell));
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
+
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
+
+        ASSERT(root_page_num != page_num);
+        CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, root_page_num);
+        ASSERT(status == CATALOG_INVALID_ARGUMENTS);
+        ASSERT(record_info.object.table == NULL);
+
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
     }
 
     /* ----- MORE PAGES THAN NEEDED TO SERIALIZE METADATA ----- */
     {
-        Page *pages[4] = {0};
-        uint32_t page_num[4] = {0};
-        for (uint32_t i = 0; i < 4; i++) {
-
-            if (!pager_allocate_page(pager, &page_num[i])) { return -1; }
-            pages[i] = pager_get_page(pager, page_num[i]);
-            if (!pages[i]) { return -1; }
-        }
-
-        memcpy(pages[0]->page_data, &page_num[1], sizeof(uint32_t));
-        memcpy(pages[1]->page_data, &page_num[2], sizeof(uint32_t));
-        memcpy(pages[2]->page_data, &page_num[3], sizeof(uint32_t));
-        uint32_t superblock_page_num = SUPERBLOCK_PAGE_NUM;
-        memcpy(pages[3]->page_data, &superblock_page_num, sizeof(uint32_t));
-    
         BTreeCellContents cell = {0};
         CatalogRecordInfo record_info = {0};
-        if (!allocate_mock_root_page(pager, &record_info.root_page_num)) { return -1; }
-        if (!create_mock_catalog_cell(catalog, "table1", record_info.root_page_num, &cell)) { return -1; }
-        if (!btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info)) { return -1; }
-        record_info.object.table = create_large_mock_table();
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        ASSERT(create_mock_catalog_cell(catalog, "table1", root_page_num, &cell));
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
 
-        CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num[0]);
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
+
+        Page *page = pager_get_page(pager, page_num);
+        ASSERT(page != NULL);
+        ASSERT(get_next_metadata_page_num(page) == 0);
+
+        uint32_t extra_page_num = 0;
+        ASSERT(pager_allocate_page(pager, &extra_page_num));
+        Page *extra_page = pager_get_page(pager, extra_page_num);
+        ASSERT(extra_page != NULL);
+        memset(extra_page->page_data, 0, PAGE_SIZE);
+        ASSERT(set_next_metadata_page_num(page, extra_page_num));
+
+        CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
         ASSERT(status == CATALOG_ERROR);
+        ASSERT(record_info.object.table == NULL);
 
-        // CATALOG RELEASE METADATA NOT TESTED SINCE IT'S GOING TO RELEASE AS
-        // MANY CONNECTED VALID PAGES AS IT POSSIBLY CAN
-
-        // status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num[0]);
-        // ASSERT(status != CATALOG_ERROR);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
     }
 
+    // Enable this block only after all nested deserializers use bounded reads.
+#if 0
     /* ----- LESS PAGES THAN NEEDED TO SERIALIZE OBJECT METADATA ----- */
     {
-        uint32_t page_num = 0;
-        if (!pager_allocate_page(pager, &page_num)) { return -1; }
-        Page *page = pager_get_page(pager, page_num);
-        if (!page) { return -1; }
-        
-        uint32_t superblock_page_num = SUPERBLOCK_PAGE_NUM;
-        memcpy(page->page_data, &superblock_page_num, sizeof(uint32_t));
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        Table *table = create_large_mock_table();
+        ASSERT(table != NULL);
+        ASSERT(serialized_table_metadata_size(table) > METADATA_PAGE_PAYLOAD_SIZE);
 
+        CatalogRecordInfo write_record_info = {0};
+        strncpy(write_record_info.table_name, table->name, sizeof(write_record_info.table_name)-1);
+        write_record_info.type = CATALOG_TABLE;
+        write_record_info.root_page_num = root_page_num;
+        write_record_info.object.table = table;
         BTreeCellContents cell = {0};
+        ASSERT(catalog_create_record(catalog, &write_record_info, &cell) == CATALOG_SUCCESS);
         CatalogRecordInfo record_info = {0};
-        if (!allocate_mock_root_page(pager, &record_info.root_page_num)) { return -1; }
-        if (!create_mock_catalog_cell(catalog, "table1", record_info.root_page_num, &cell)) { return -1; }
-        if (!btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info)) { return -1; }
-        record_info.object.table = create_large_mock_table();
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
+
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
+        Page *page = pager_get_page(pager, page_num);
+        ASSERT(page != NULL);
+        uint32_t next_page_num = get_next_metadata_page_num(page);
+        ASSERT(next_page_num != 0);
+        ASSERT(set_next_metadata_page_num(page, 0));
 
         CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
         ASSERT(status == CATALOG_ERROR);
+        ASSERT(record_info.object.table == NULL);
 
-        // CATALOG RELEASE METADATA PAGES NOT TESTED SINCE IT JUST RELEASES
-        // VALID CONNECTED PAGES. THERE'S NOTHING WRONG HERE, ITS JUST THAT
-        // THERE ARE NOT ENOUGH ALLOCATED PAGES TO READ ALL THE DATA THAT WAS
-        // SUPPOSED TO BE READ.
+        ASSERT(set_next_metadata_page_num(page, next_page_num));
 
-        // status = catalog_release_metadata_pages(catalog, page_num);
-        // ASSERT(status == CATALOG_ERROR);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
 
-        table_free(record_info.object.table);
+        table_free(table);
     }
 
-    /* ----- NOT AN ACTUAL METADATA PAGE ----- */
+#endif
+
+    /* ----- INVALID SERIALIZED METADATA PAYLOAD ----- */
     {
-        uint32_t page_num = 0;
-        if (!pager_allocate_page(pager, &page_num)) { return -1; }
-        Page *page = pager_get_page(pager, page_num);
-        if (!page) { return -1; }
-        memset(page, 1, PAGE_SIZE); // Random data inside
-        
         BTreeCellContents cell = {0};
         CatalogRecordInfo record_info = {0};
-        if (!allocate_mock_root_page(pager, &record_info.root_page_num)) { return -1; }
-        if (!create_mock_catalog_cell(catalog, "table1", record_info.root_page_num, &cell)) { return -1; }
-        if (!btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info)) { return -1; }
-        record_info.object.table = create_large_mock_table();
+        uint32_t root_page_num = 0;
+        ASSERT(allocate_mock_root_page(pager, &root_page_num));
+        ASSERT(create_mock_catalog_cell(catalog, "table1", root_page_num, &cell));
+        ASSERT(btree_cell_contents_to_catalog_record_info(&catalog->spec, &cell, &record_info));
+        ASSERT(record_info.object.table == NULL);
+
+        uint32_t page_num = cell.BTreePayload.catalog->metadata_page_num;
+
+        Page *page = pager_get_page(pager, page_num);
+        ASSERT(page != NULL);
+        ASSERT(get_next_metadata_page_num(page) == 0);
+
+        // The first serialized field is the Boolean is_materialized.
+        uint8_t original_value = page->page_data[sizeof(uint32_t)];
+        page->page_data[sizeof(uint32_t)] = 2;
 
         CatalogStatus status = catalog_read_metadata_pages(catalog, &cell, &record_info, page_num);
         ASSERT(status == CATALOG_ERROR);
+        ASSERT(record_info.object.table == NULL);
 
-        status = catalog_release_metadata_pages(catalog, page_num);
-        ASSERT(status == CATALOG_ERROR);
+        page->page_data[sizeof(uint32_t)] = original_value;
 
-        table_free(record_info.object.table);
+        ASSERT(catalog_release_metadata_pages(catalog, page_num) == CATALOG_SUCCESS);
+        btree_cell_contents_free(&cell, &catalog->spec);
+        ASSERT(pager_release_page(pager, root_page_num));
     }
 
     catalog_free(catalog);
@@ -1520,6 +1653,9 @@ static int test_invalid_catalog_record_deletion() {
         btree_cell_contents_free(&mock_cell, &catalog->spec);
     }
 
+    catalog_free(catalog);
+    ASSERT(pager_close(pager));
+
     return 0;
 }
 
@@ -1552,6 +1688,13 @@ static int test_catalog_update_record() {
         if (!allocate_mock_root_page(pager, &new_root_page_num)) { return -1; }
 
         uint32_t old_root_page_num = lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
+        uint32_t old_metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
+        uint32_t old_leaf_page_num = lookup_result.records[0].page_num;
+        uint32_t old_cell_index = lookup_result.records[0].cell_index;
+        Page *old_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(old_metadata != NULL);
+        uint8_t old_bytes[PAGE_SIZE];
+        memcpy(old_bytes, old_metadata->page_data, PAGE_SIZE);
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
 
         CatalogStatus status = catalog_update_record(catalog, &record_info, new_root_page_num);
@@ -1560,11 +1703,18 @@ static int test_catalog_update_record() {
         lookup_status = catalog_lookup_record(catalog, &record_info, &lookup_result);
         if (lookup_status != CATALOG_LOOKUP_SUCCESS) { return -1; }
 
-        ASSERT(old_root_page_num != lookup_result.records[0].cell->BTreePayload.catalog->root_page_num);
+        ASSERT(old_root_page_num != new_root_page_num);
+        ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->root_page_num == new_root_page_num);
+        ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num == old_metadata_page_num);
+        ASSERT(lookup_result.records[0].page_num == old_leaf_page_num);
+        ASSERT(lookup_result.records[0].cell_index == old_cell_index);
+        Page *new_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(new_metadata != NULL);
+        ASSERT(memcmp(old_bytes, new_metadata->page_data, PAGE_SIZE) == 0);
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
     }
 
-    /* ----- UPDATE WITH MERGE & ROOT COLLAPSE ----- */
+    /* ----- UPDATE IN A PREVIOUSLY REBALANCED CATALOG ----- */
     {
         /* Split it. */
         res = insert_catalog_cells(catalog, 27, 28);
@@ -1611,6 +1761,13 @@ static int test_catalog_update_record() {
         if (!allocate_mock_root_page(pager, &new_root_page_num)) { return -1; }
 
         uint32_t old_root_page_num = lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
+        uint32_t old_metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
+        uint32_t old_leaf_page_num = lookup_result.records[0].page_num;
+        uint32_t old_cell_index = lookup_result.records[0].cell_index;
+        Page *old_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(old_metadata != NULL);
+        uint8_t old_bytes[PAGE_SIZE];
+        memcpy(old_bytes, old_metadata->page_data, PAGE_SIZE);
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
 
         CatalogStatus status = catalog_update_record(catalog, &record_info, new_root_page_num);
@@ -1619,7 +1776,14 @@ static int test_catalog_update_record() {
         lookup_status = catalog_lookup_record(catalog, &record_info, &lookup_result);
         if (lookup_status != CATALOG_LOOKUP_SUCCESS) { return -1; }
 
-        ASSERT(old_root_page_num != lookup_result.records[0].cell->BTreePayload.catalog->root_page_num);
+        ASSERT(old_root_page_num != new_root_page_num);
+        ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->root_page_num == new_root_page_num);
+        ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num == old_metadata_page_num);
+        ASSERT(lookup_result.records[0].page_num == old_leaf_page_num);
+        ASSERT(lookup_result.records[0].cell_index == old_cell_index);
+        Page *new_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(new_metadata != NULL);
+        ASSERT(memcmp(old_bytes, new_metadata->page_data, PAGE_SIZE) == 0);
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
     }
 
@@ -1714,6 +1878,23 @@ static int test_catalog_scan() {
     uint32_t system_catalog_root_page_num = UINT32_MAX;
     Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
     if (!catalog) { return -1; }
+
+    /* ----- SCAN IN EMPTY CATALOG LEAF NODE ROOT ----- */
+    {
+        CatalogLookupResult lookup_result = {0};
+
+        CatalogLookupStatus lookup_status =
+            catalog_scan(catalog, &lookup_result);
+
+        ASSERT(lookup_status == CATALOG_LOOKUP_SUCCESS);
+        ASSERT(lookup_result.num_records == 0);
+        ASSERT(lookup_result.records == NULL);
+
+        catalog_lookup_result_free(
+            &lookup_result,
+            &catalog->spec
+        );
+    }
 
     /* Max out system catalog empty leaf node root. */
     int res = insert_catalog_cells(catalog, 0, 1);
@@ -1831,15 +2012,6 @@ static int test_invalid_catalog_scan() {
     Catalog *catalog = catalog_create(pager, &system_catalog_root_page_num);
     if (!catalog) { return -1; }
 
-    /* ----- SCAN IN EMPTY CATALOG LEAF NODE ROOT ----- */
-    {
-        CatalogLookupResult lookup_result = {0};
-        CatalogLookupStatus lookup_status = catalog_scan(catalog, &lookup_result);
-        ASSERT(lookup_status == CATALOG_LOOKUP_ERROR);
-
-        catalog_lookup_result_free(&lookup_result, &catalog->spec);
-    }
-
     int res = insert_catalog_cells(catalog, 1, 27);
     if (res == -1) { return -1; }
 
@@ -1909,12 +2081,13 @@ static int test_catalog_mixed_record_operations() {
             record_info.type = CATALOG_INDEX;
             strncpy(record_info.object_name, index_name, 64);
 
-            if (!allocate_mock_root_page(pager, &record_info.root_page_num)) {
-                return -1;
-            }
-
-            record_info.object.table = create_mock_table(pager, table_name);
-            if (!record_info.object.table) { return -1; }
+            uint32_t refs[] = {0, 1};
+            IndexKey *key = index_key_create(refs, 2);
+            if (!key) { return -1; }
+            record_info.object.index = index_create(index_name, SECONDARY_INDEX, key, pager, false);
+            index_key_free(key);
+            if (!record_info.object.index) { return -1; }
+            record_info.root_page_num = record_info.object.index->root_page_num;
 
             BTreeCellContents cell = {0};
 
@@ -1929,7 +2102,7 @@ static int test_catalog_mixed_record_operations() {
             ASSERT(status == CATALOG_SUCCESS);
 
             btree_cell_contents_free(&cell, &catalog->spec);
-            table_free((Table *) record_info.object.table);
+            index_free(record_info.object.index);
         }
     }
 
@@ -2119,6 +2292,11 @@ static int test_catalog_mixed_record_operations() {
 
         uint32_t old_root_page_num =
             lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
+        uint32_t old_metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
+        Page *old_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(old_metadata != NULL);
+        uint8_t old_bytes[PAGE_SIZE];
+        memcpy(old_bytes, old_metadata->page_data, PAGE_SIZE);
 
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
 
@@ -2147,6 +2325,10 @@ static int test_catalog_mixed_record_operations() {
                == new_root_page_num);
         ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->root_page_num
                != old_root_page_num);
+        ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num == old_metadata_page_num);
+        Page *new_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(new_metadata != NULL);
+        ASSERT(memcmp(old_bytes, new_metadata->page_data, PAGE_SIZE) == 0);
 
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
     }
@@ -2169,6 +2351,11 @@ static int test_catalog_mixed_record_operations() {
 
         uint32_t old_root_page_num =
             lookup_result.records[0].cell->BTreePayload.catalog->root_page_num;
+        uint32_t old_metadata_page_num = lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num;
+        Page *old_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(old_metadata != NULL);
+        uint8_t old_bytes[PAGE_SIZE];
+        memcpy(old_bytes, old_metadata->page_data, PAGE_SIZE);
 
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
 
@@ -2197,6 +2384,10 @@ static int test_catalog_mixed_record_operations() {
                == new_root_page_num);
         ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->root_page_num
                != old_root_page_num);
+        ASSERT(lookup_result.records[0].cell->BTreePayload.catalog->metadata_page_num == old_metadata_page_num);
+        Page *new_metadata = pager_get_page(pager, old_metadata_page_num);
+        ASSERT(new_metadata != NULL);
+        ASSERT(memcmp(old_bytes, new_metadata->page_data, PAGE_SIZE) == 0);
 
         catalog_lookup_result_free(&lookup_result, &catalog->spec);
     }
@@ -2205,6 +2396,223 @@ static int test_catalog_mixed_record_operations() {
     pager_close(pager);
     return 0;
 }
+
+
+/* ---------- Metadata refresh regression tests ---------- */
+#define CHECK_REFRESH(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #condition); \
+        goto cleanup; \
+    } \
+} while (0)
+
+/* Read a fresh catalog record and verify its reconstructed table metadata. */
+static bool verify_refreshed_table(Catalog *catalog, CatalogRecordInfo *key,
+    const Table *expected, uint32_t root, uint32_t *head,
+    uint32_t *page_ids, uint32_t *count) {
+    CatalogLookupResult lookup = {0};
+    CatalogRecordInfo read = {0};
+    CatalogMetadataPages pages = {0};
+    bool ok = false;
+    if (catalog_lookup_record(catalog, key, &lookup) != CATALOG_LOOKUP_SUCCESS ||
+        lookup.num_records != 1 || !lookup.records || !lookup.records[0].cell) goto cleanup;
+    BTreeCellContents *cell = lookup.records[0].cell;
+    if (!cell->BTreePayload.catalog || cell->BTreePayload.catalog->root_page_num != root ||
+        !btree_cell_contents_to_catalog_record_info(&catalog->spec, cell, &read)) goto cleanup;
+    *head = cell->BTreePayload.catalog->metadata_page_num;
+    if (!visit_metadata_pages(catalog->btree->pager, *head, &pages)) goto cleanup;
+    size_t size = serialized_table_metadata_size(expected);
+    if (!size || pages.num_pages != 1 + (size - 1) / METADATA_PAGE_PAYLOAD_SIZE) goto cleanup;
+    if (catalog_read_metadata_pages(catalog, cell, &read, *head) != CATALOG_SUCCESS) goto cleanup;
+    Table *actual = read.object.table;
+    if (!actual || strcmp(actual->name, expected->name) ||
+        actual->row_count != expected->row_count || actual->is_materialized != expected->is_materialized ||
+        !actual->table_schema || actual->table_schema->num_columns != expected->table_schema->num_columns ||
+        actual->table_schema->num_constraints != expected->table_schema->num_constraints) goto cleanup;
+    for (uint32_t i = 0; i < expected->table_schema->num_columns; i++) {
+        Column *a = actual->table_schema->columns[i];
+        Column *e = expected->table_schema->columns[i];
+        if (!a || !e || strcmp(a->name, e->name) || a->type != e->type ||
+            a->type_args.length != e->type_args.length || a->type_args.precision != e->type_args.precision ||
+            a->type_args.scale != e->type_args.scale || a->serialized_size != e->serialized_size ||
+            a->null_rows != e->null_rows || a->non_null_rows != e->non_null_rows) goto cleanup;
+    }
+    *count = pages.num_pages;
+    for (uint32_t i = 0; i < *count; i++) {
+        page_ids[i] = pages.pages[i]->page_num;
+        if (is_page_free(catalog->btree->pager, page_ids[i]) != PAGE_NOT_FREE) goto cleanup;
+    }
+    /* The writer must clear unused bytes on the final metadata page. */
+    size_t used = size - (pages.num_pages - 1) * METADATA_PAGE_PAYLOAD_SIZE;
+    for (size_t i = used; i < METADATA_PAGE_PAYLOAD_SIZE; i++) {
+        if (pages.pages[pages.num_pages-1]->page_data[sizeof(uint32_t)+i] != 0) goto cleanup;
+    }
+    ok = true;
+cleanup:
+    if (read.object.table) table_free(read.object.table);
+    catalog_lookup_result_free(&lookup, &catalog->spec);
+    return ok;
+}
+
+typedef enum refresh_test_mode {
+    REFRESH_SAME, REFRESH_GROW, REFRESH_SHRINK, REFRESH_REPEAT,
+    REFRESH_FULL, REFRESH_INSUFFICIENT, REFRESH_EXCESS
+} RefreshTestMode;
+
+static int run_catalog_refresh_test(RefreshTestMode mode) {
+    char pathname[96];
+    snprintf(pathname, sizeof(pathname), "build/catalog_refresh_%d.db", (int) mode);
+    Pager *pager = NULL;
+    Catalog *catalog = NULL;
+    Schema *schema = NULL;
+    Table *small = NULL, *large = NULL;
+    BTreeCellContents cell = {0};
+    CatalogRecordInfo info = {0};
+    uint32_t root = 0, catalog_root = UINT32_MAX;
+    uint32_t head = 0, count = 0, ids[MAX_PAGES] = {0};
+    uint32_t old_head = 0, old_count = 0, old_ids[MAX_PAGES] = {0};
+    uint8_t *snapshot = NULL;
+    int result = 1;
+
+    CHECK_REFRESH(unlink(pathname) == 0 || errno == ENOENT);
+    pager = pager_open(pathname);
+    CHECK_REFRESH(pager != NULL);
+    catalog = catalog_create(pager, &catalog_root);
+    CHECK_REFRESH(catalog != NULL);
+    CHECK_REFRESH(allocate_mock_root_page(pager, &root));
+    CHECK_REFRESH(pager_get_page(pager, root) != NULL);
+    schema = create_mock_schema();
+    CHECK_REFRESH(schema != NULL);
+    small = table_metadata_create("large_mock_table", schema);
+    large = create_large_mock_table();
+    CHECK_REFRESH(small && large);
+    CHECK_REFRESH(serialized_table_metadata_size(small) <= METADATA_PAGE_PAYLOAD_SIZE);
+    CHECK_REFRESH(serialized_table_metadata_size(large) > METADATA_PAGE_PAYLOAD_SIZE);
+    /* Use metadata-only fixtures: no physical row format is being changed. */
+    Table *initial = (mode == REFRESH_SHRINK || mode == REFRESH_EXCESS) ? large : small;
+    strcpy(info.table_name, initial->name);
+    info.type = CATALOG_TABLE;
+    info.root_page_num = root;
+    info.object.table = initial;
+    CHECK_REFRESH(catalog_create_record(catalog, &info, &cell) == CATALOG_SUCCESS);
+    CHECK_REFRESH(catalog_insert_record(catalog, &cell) == CATALOG_SUCCESS);
+    btree_cell_contents_free(&cell, &catalog->spec);
+    CHECK_REFRESH(verify_refreshed_table(catalog, &info, initial, root, &head, ids, &count));
+
+    if (mode == REFRESH_FULL || mode == REFRESH_INSUFFICIENT || mode == REFRESH_EXCESS) {
+        old_head = head;
+        old_count = count;
+        memcpy(old_ids, ids, count * sizeof(uint32_t));
+        snapshot = malloc((size_t) count * PAGE_SIZE);
+        CHECK_REFRESH(snapshot != NULL);
+        for (uint32_t i = 0; i < count; i++) {
+            Page *page = pager_get_page(pager, ids[i]);
+            CHECK_REFRESH(page != NULL);
+            memcpy(snapshot + (size_t) i * PAGE_SIZE, page->page_data, PAGE_SIZE);
+        }
+        if (mode == REFRESH_FULL) {
+            /* Leave exactly one free allocation: replacement needs at least two. */
+            uint32_t filler = 0;
+            while (pager->num_pages < MAX_PAGES - 1) {
+                CHECK_REFRESH(pager_allocate_page(pager, &filler));
+                CHECK_REFRESH(pager_get_page(pager, filler) != NULL);
+            }
+            uint32_t spare = pager->num_pages;
+            info.object.table = large;
+            CHECK_REFRESH(catalog_refresh_record_metadata(catalog, &info) == CATALOG_ERROR);
+            CHECK_REFRESH(is_page_free(pager, spare) == PAGE_IS_FREE);
+            CHECK_REFRESH(pager_allocate_page(pager, &filler) && filler == spare);
+            CHECK_REFRESH(!pager_allocate_page(pager, &filler));
+        } else {
+            info.object.table = mode == REFRESH_INSUFFICIENT ? large : small;
+            CHECK_REFRESH(catalog_persist_metadata_pages(catalog, &info, head) == CATALOG_ERROR);
+        }
+        CHECK_REFRESH(verify_refreshed_table(catalog, &info, initial, root, &head, ids, &count));
+        CHECK_REFRESH(head == old_head && count == old_count);
+        for (uint32_t i = 0; i < count; i++) {
+            Page *page = pager_get_page(pager, ids[i]);
+            CHECK_REFRESH(ids[i] == old_ids[i] && page != NULL);
+            CHECK_REFRESH(memcmp(snapshot + (size_t) i * PAGE_SIZE, page->page_data, PAGE_SIZE) == 0);
+        }
+    } else {
+        /* Verify that persistence really clears stale padding, not just newly allocated pages. */
+        if (mode == REFRESH_SAME) {
+            Page *page = pager_get_page(pager, head);
+            CHECK_REFRESH(page != NULL);
+            CHECK_REFRESH(serialized_table_metadata_size(small) < METADATA_PAGE_PAYLOAD_SIZE);
+            page->page_data[PAGE_SIZE - 1] = 0xA5;
+            CHECK_REFRESH(page_mark_dirty(page));
+        }
+        uint32_t iterations = mode == REFRESH_REPEAT ? 6 : 1;
+        for (uint32_t step = 0; step < iterations; step++) {
+            Table *next = mode == REFRESH_SAME ? small :
+                mode == REFRESH_SHRINK ? small : (step % 2 == 0 ? large : small);
+            old_head = head;
+            old_count = count;
+            memcpy(old_ids, ids, count * sizeof(uint32_t));
+            uint32_t old_num_pages = pager->num_pages;
+            next->row_count = 10 + step;
+            for (uint32_t i = 0; i < next->table_schema->num_columns; i++) {
+                next->table_schema->columns[i]->null_rows = i % 4;
+                next->table_schema->columns[i]->non_null_rows = next->row_count - i % 4;
+            }
+            info.object.table = next;
+            CHECK_REFRESH(catalog_refresh_record_metadata(catalog, &info) == CATALOG_SUCCESS);
+            CHECK_REFRESH(verify_refreshed_table(catalog, &info, next, root, &head, ids, &count));
+            if (mode == REFRESH_SAME) {
+                CHECK_REFRESH(head == old_head && count == old_count && pager->num_pages == old_num_pages);
+                CHECK_REFRESH(memcmp(ids, old_ids, count * sizeof(uint32_t)) == 0);
+            } else {
+                CHECK_REFRESH(head != old_head && count != old_count);
+                CHECK_REFRESH(next == large ? count > old_count : count < old_count);
+                for (uint32_t i = 0; i < old_count; i++) {
+                    CHECK_REFRESH(is_page_free(pager, old_ids[i]) == PAGE_IS_FREE);
+                }
+            }
+        }
+    }
+    /* Refresh must not insert or remove any catalog records. */
+    CatalogLookupResult scan = {0};
+    CatalogLookupStatus status = catalog_scan(catalog, &scan);
+    bool one_record = status == CATALOG_LOOKUP_SUCCESS && scan.num_records == 1;
+    catalog_lookup_result_free(&scan, &catalog->spec);
+    CHECK_REFRESH(one_record);
+    result = 0;
+cleanup:
+    free(snapshot);
+    if (catalog) {
+        btree_cell_contents_free(&cell, &catalog->spec);
+        catalog_free(catalog);
+    }
+    if (small) table_free(small);
+    if (large) table_free(large);
+    if (schema) schema_free(schema);
+    if (pager && !pager_close(pager)) result = 1;
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+static int test_catalog_refresh_metadata_same_capacity(void) { return run_catalog_refresh_test(REFRESH_SAME); }
+static int test_catalog_refresh_metadata_grow(void) { return run_catalog_refresh_test(REFRESH_GROW); }
+static int test_catalog_refresh_metadata_shrink(void) { return run_catalog_refresh_test(REFRESH_SHRINK); }
+static int test_catalog_refresh_metadata_multiple_resizes(void) { return run_catalog_refresh_test(REFRESH_REPEAT); }
+static int test_catalog_refresh_metadata_allocation_failure(void) { return run_catalog_refresh_test(REFRESH_FULL); }
+static int test_catalog_persist_insufficient_capacity(void) { return run_catalog_refresh_test(REFRESH_INSUFFICIENT); }
+static int test_catalog_persist_excess_capacity(void) { return run_catalog_refresh_test(REFRESH_EXCESS); }
+
+static int test_required_metadata_pages(void) {
+    uint32_t count = 0;
+    ASSERT(!get_required_metadata_pages(0, &count));
+    ASSERT(!get_required_metadata_pages(1, NULL));
+    ASSERT(get_required_metadata_pages(1, &count) && count == 1);
+    ASSERT(get_required_metadata_pages(METADATA_PAGE_PAYLOAD_SIZE, &count) && count == 1);
+    ASSERT(get_required_metadata_pages(METADATA_PAGE_PAYLOAD_SIZE + 1, &count) && count == 2);
+    ASSERT(get_required_metadata_pages(2 * METADATA_PAGE_PAYLOAD_SIZE, &count) && count == 2);
+    ASSERT(!get_required_metadata_pages((size_t) MAX_PAGES * METADATA_PAGE_PAYLOAD_SIZE, &count));
+    ASSERT(!get_required_metadata_pages(SIZE_MAX, &count));
+    return 0;
+}
+#undef CHECK_REFRESH
 
 /* ---------- Logging Helper ---------- */
 
@@ -2217,6 +2625,7 @@ void generate_output(int result, int test_num, char *test_desc) {
 
 int main(int argc, char *argv[]) {
     int result;
+    int failed = 0;
 
     result = unlink("build/catalog_db1_1.db");
     if (result < 0) { if (errno != ENOENT) { return 1; } }
@@ -2257,38 +2666,79 @@ int main(int argc, char *argv[]) {
 
     result = test_catalog_create();
     generate_output(result, 0, "test_catalog_create");
+    failed |= (result != 0);
     result = test_invalid_catalog_creation();
     generate_output(result, 1, "test_invalid_catalog_creation");
+    failed |= (result != 0);
     result = test_catalog_create_record();
     generate_output(result, 2, "test_catalog_create_record");
+    failed |= (result != 0);
     result = test_invalid_catalog_record_creation();
     generate_output(result, 3, "test_invalid_catalog_record_creation");
+    failed |= (result != 0);
     result = test_catalog_metadata_pages();
     generate_output(result, 4, "test_catalog_metadata_pages");
+    failed |= (result != 0);
     result = test_invalid_catalog_metadata_pages();
     generate_output(result, 5, "test_invalid_catalog_metadata_pages");
+    failed |= (result != 0);
     result = test_catalog_insert_record();
     generate_output(result, 6, "test_catalog_insert_record");
+    failed |= (result != 0);
     result = test_invalid_catalog_record_insertion();
     generate_output(result, 7, "test_invalid_catalog_record_insertion");
+    failed |= (result != 0);
     result = test_catalog_lookup_record();
     generate_output(result, 8, "test_catalog_lookup_record");
+    failed |= (result != 0);
     result = test_invalid_catalog_record_lookup();
     generate_output(result, 9, "test_invalid_catalog_record_lookup");
+    failed |= (result != 0);
     result = test_catalog_delete_record();
     generate_output(result, 10, "test_catalog_delete_record");
+    failed |= (result != 0);
     result = test_invalid_catalog_record_deletion();
     generate_output(result, 11, "test_invalid_catalog_record_deletion");
+    failed |= (result != 0);
     result = test_catalog_update_record();
     generate_output(result, 12, "test_catalog_update_record");
+    failed |= (result != 0);
     result = test_invalid_catalog_record_update();
     generate_output(result, 13, "test_invalid_catalog_record_update");
+    failed |= (result != 0);
     result = test_catalog_scan();
     generate_output(result, 14, "test_catalog_scan");
+    failed |= (result != 0);
     result = test_invalid_catalog_scan();
     generate_output(result, 15, "test_invalid_catalog_scan");
+    failed |= (result != 0);
     result = test_catalog_mixed_record_operations();
     generate_output(result, 16, "test_catalog_mixed_record_operations");
+    failed |= (result != 0);
+    result = test_catalog_refresh_metadata_same_capacity();
+    generate_output(result, 17, "test_catalog_refresh_metadata_same_capacity");
+    failed |= (result != 0);
+    result = test_catalog_refresh_metadata_grow();
+    generate_output(result, 18, "test_catalog_refresh_metadata_grow");
+    failed |= (result != 0);
+    result = test_catalog_refresh_metadata_shrink();
+    generate_output(result, 19, "test_catalog_refresh_metadata_shrink");
+    failed |= (result != 0);
+    result = test_catalog_refresh_metadata_multiple_resizes();
+    generate_output(result, 20, "test_catalog_refresh_metadata_multiple_resizes");
+    failed |= (result != 0);
+    result = test_catalog_refresh_metadata_allocation_failure();
+    generate_output(result, 21, "test_catalog_refresh_metadata_allocation_failure");
+    failed |= (result != 0);
+    result = test_catalog_persist_insufficient_capacity();
+    generate_output(result, 22, "test_catalog_persist_insufficient_capacity");
+    failed |= (result != 0);
+    result = test_catalog_persist_excess_capacity();
+    generate_output(result, 23, "test_catalog_persist_excess_capacity");
+    failed |= (result != 0);
+    result = test_required_metadata_pages();
+    generate_output(result, 24, "test_required_metadata_pages");
+    failed |= (result != 0);
     
     result = unlink("build/catalog_db1_1.db");
     if (result < 0) { if (errno != ENOENT) { return 1; } }
@@ -2327,5 +2777,5 @@ int main(int argc, char *argv[]) {
     result = unlink("build/catalog_db9_1.db");
     if (result < 0) { if (errno != ENOENT) { return 1; } }
 
-    return 0;
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

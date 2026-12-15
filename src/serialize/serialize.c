@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../include/serialize.h"
+#include "serialize_utils.h"
 #include "../../include/index.h"
 #include "../../include/row.h"
 #include "../../include/data_types.h"
@@ -14,6 +15,8 @@
 #include "../../include/constraints.h"
 #include "../../include/expressions.h"
 #include "../../include/encoding.h"
+#include "../catalog/catalog_utils.h"
+
 
 /* Serialize/Deserialize cell contents type agnostic functions. */
 bool serialize_cell_contents(uint8_t *write_offset, BTreePage *btree_page, BTreeCellContents *cell, BTreeIndexSpec *spec) {
@@ -599,29 +602,22 @@ Value *deserialize_value_data(Column *column, bool is_null, void *offset) {
 
 /* Serialize/Deserialize Catalog Leaf Cell. */
 bool serialize_catalog_leaf_node(uint8_t *write_offset, BTreeCellContents *cell, BTreeIndexSpec *spec) {
-    if (!write_offset || !cell || !spec) {
-        printf("serialize_catalog_leaf_node: Invalid input data.\n");
+    if (!write_offset || !spec ||
+        spec->payload_type != BTREE_CATALOG_PAYLOAD ||
+        !catalog_validate_leaf_cell(cell)) {
         return false;
     }
 
-    // Validating catalog payload
     CatalogPayload *catalog = cell->BTreePayload.catalog;
-    if (!catalog) {
-        printf("serialize_catalog_leaf_node: Catalog payload is NULL.\n");
-        return false;
-    }
-    
+
     // Serialize the Catalog key
     if (!serialize_keys(&write_offset, cell, spec)) {
         return false;
     }
 
-    if (catalog->type != CATALOG_TABLE && catalog->type != CATALOG_INDEX) {
-        return false;
-    }
-
     // Serializing the Catalog payload
     uint8_t disk_type = catalog->type == CATALOG_TABLE ? 0 : 1;
+
     store_u8_le(write_offset, disk_type);
     write_offset += sizeof(uint8_t);
 
@@ -636,19 +632,22 @@ bool serialize_catalog_leaf_node(uint8_t *write_offset, BTreeCellContents *cell,
 
 bool deserialize_catalog_leaf_node(uint8_t *read_offset, BTreeCellView *cell_view, BTreeCellContents *cell,
     BTreeIndexSpec *spec) {
-    if (!read_offset || !cell_view || !cell || !spec || !spec->index_key) {
-        printf("deserialize_catalog_leaf_node: Invalid input data.\n");
+    if (!read_offset || !cell_view || !cell || !spec || !spec->index_key ||
+        spec->payload_type != BTREE_CATALOG_PAYLOAD ||
+        spec->index_key->num_columns != CATALOG_KEY_COUNT ||
+        cell_view->key.key_size != CATALOG_KEY_SIZE ||
+        cell_view->payload_size != CATALOG_CELL_SIZE - CATALOG_KEY_SIZE) {
         return false;
     }
 
     // Setting key metadata
+    cell->type = BTREE_LEAF_NODE;
     cell->key_size = cell_view->key.key_size;
     cell->num_keys = spec->index_key->num_columns;
     cell->cell_size = cell->key_size + cell_view->payload_size;
 
     cell->keys = (Value **) calloc(cell->num_keys, sizeof(Value *));
     if (!cell->keys) {
-        printf("deserialize_catalog_leaf_node: Catalog key array could not be allocated.\n");
         return false;
     }
 
@@ -661,8 +660,6 @@ bool deserialize_catalog_leaf_node(uint8_t *read_offset, BTreeCellView *cell_vie
     // Allocating the catalog payload structure
     CatalogPayload *catalog = (CatalogPayload *) calloc(1, sizeof(CatalogPayload));
     if (!catalog) {
-        printf("deserialize_catalog_leaf_node: Catalog payload could not be allocated.\n");
-
         value_free_array(cell->keys, cell->num_keys);
         cell->keys = NULL;
         return false;
@@ -680,16 +677,19 @@ bool deserialize_catalog_leaf_node(uint8_t *read_offset, BTreeCellView *cell_vie
     catalog->metadata_page_num = load_u32_le(read_offset);
     read_offset += sizeof(uint32_t);
 
-    if (catalog->type != CATALOG_TABLE && catalog->type != CATALOG_INDEX) {
-        printf("deserialize_catalog_leaf_node: Invalid catalog entry type.\n");
+    // Attach the reconstructed payload before validating the cell
+    cell->BTreePayload.catalog = catalog;
+
+    // Validate the reconstructed catalog record
+    if (!catalog_validate_leaf_cell(cell)) {
         free(catalog);
+        cell->BTreePayload.catalog = NULL;
 
         value_free_array(cell->keys, cell->num_keys);
         cell->keys = NULL;
+
         return false;
     }
-
-    cell->BTreePayload.catalog = catalog;
 
     return true;
 }
@@ -1146,242 +1146,291 @@ bool serialize_expression_node(uint8_t **write_offset, const ExpressionNode *exp
     return true;
 }
 
-bool deserialize_index_metadata(Pager *pager, BTreeCellContents *catalog_cell, Index **index) {
-    if (!catalog_cell || !catalog_cell->BTreePayload.catalog
-        || catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !catalog_cell->BTreePayload.catalog->root_page_num
-        || !catalog_cell->BTreePayload.catalog->metadata_page_num || !index) {
+bool deserialize_index_metadata(EncodingByteReader *reader, const BTreeCellContents *catalog_cell,
+    Index **index) {
+    if (!reader || !reader->src ||
+        !catalog_validate_leaf_cell(catalog_cell) ||
+        catalog_cell->BTreePayload.catalog->type != CATALOG_INDEX ||
+        !index || *index) {
         return false;
     }
 
     *index = (Index *) calloc(1, sizeof(Index));
+
     if (!(*index)) {
         return false;
     }
 
-    // Copy over metadata already stored in CatalogPayload
-    strncpy((*index)->name, catalog_cell->keys[2]->value.char_val.string, 64); // Index name
-    (*index)->root_page_num = catalog_cell->BTreePayload.catalog->root_page_num; // Index Root Page Num
+    // Reconstruct index metadata stored in the catalog cell
+    strncpy((*index)->name, catalog_cell->keys[2]->value.char_val.string, 63);
+    (*index)->name[63] = '\0';
 
-    Page *metadata_page = pager_get_page(pager, catalog_cell->BTreePayload.catalog->metadata_page_num);
-    if (!metadata_page) {
-        index_free(*index);
-        *index = NULL;
-        return false;
-    }
-    uint8_t *read_offset = metadata_page->page_data + sizeof(uint32_t);
+    (*index)->root_page_num = catalog_cell->BTreePayload.catalog->root_page_num;
 
+    // Reconstruct metadata stored in the buffer
     uint8_t index_type;
-    index_type = load_u8_le(read_offset);
-    read_offset += sizeof(uint8_t);
+
+    if (!encoding_reader_read_u8(reader, &index_type)) {
+        goto cleanup;
+    }
 
     if (index_type > SECONDARY_INDEX) {
-        index_free(*index);
-        *index = NULL;
-        return false;
+        goto cleanup;
     }
 
     (*index)->type = (IndexType) index_type;
 
     (*index)->key = (IndexKey *) calloc(1, sizeof(IndexKey));
+
     if (!(*index)->key) {
-        index_free(*index);
-        *index = NULL;
-        return false;
+        goto cleanup;
     }
 
-    (*index)->key->num_columns = load_u32_le(read_offset);
-    read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &(*index)->key->num_columns)) {
+        goto cleanup;
+    }
 
     if ((*index)->key->num_columns == 0) {
-        index_free(*index);
-        *index = NULL;        
-        return false;
+        goto cleanup;
+    }
+
+    if (reader->remaining < sizeof(uint8_t)) {
+        goto cleanup;
+    }
+
+    if ((*index)->key->num_columns > (reader->remaining - sizeof(uint8_t)) / sizeof(uint32_t)) {
+        goto cleanup;
     }
 
     (*index)->key->column_index_array = (uint32_t *) calloc((*index)->key->num_columns, sizeof(uint32_t));
+
     if (!(*index)->key->column_index_array) {
-        index_free(*index);
-        *index = NULL;     
-        return false;
+        goto cleanup;
     }
 
     for (uint32_t i = 0; i < (*index)->key->num_columns; i++) {
-        (*index)->key->column_index_array[i] = load_u32_le(read_offset);
-        read_offset += sizeof(uint32_t);
+        if (!encoding_reader_read_u32(reader, &(*index)->key->column_index_array[i])) {
+            goto cleanup;
+        }
     }
 
     uint8_t is_unique;
-    is_unique = load_u8_le(read_offset);
-    read_offset += sizeof(uint8_t);
+
+    if (!encoding_reader_read_u8(reader, &is_unique)) {
+        goto cleanup;
+    }
 
     if (is_unique > 1) {
-        index_free(*index);
-        *index = NULL;
-        return false;
+        goto cleanup;
     }
+
     (*index)->is_unique = is_unique;
 
     if ((*index)->type == PRIMARY_INDEX && !(*index)->is_unique) {
-        index_free(*index);
-        *index = NULL;
-        return false;
+        goto cleanup;
     }
 
     return true;
+
+cleanup:
+    index_free(*index);
+    *index = NULL;
+    return false;
 }
 
-bool deserialize_table_metadata(Pager *pager, BTreeCellContents *catalog_cell, Table **table) {
-    if (!catalog_cell || !catalog_cell->BTreePayload.catalog
-        || catalog_cell->BTreePayload.catalog->type > CATALOG_INDEX
-        || !catalog_cell->BTreePayload.catalog->root_page_num
-        || !catalog_cell->BTreePayload.catalog->metadata_page_num || !table) {
+bool deserialize_table_metadata(EncodingByteReader *reader, const BTreeCellContents *catalog_cell,
+    Table **table) {
+    if (!reader || !reader->src ||
+        !catalog_validate_leaf_cell(catalog_cell) ||
+        catalog_cell->BTreePayload.catalog->type != CATALOG_TABLE ||
+        !table || *table) {
         return false;
     }
 
     *table = (Table *) calloc(1, sizeof(Table));
+
     if (!(*table)) {
         return false;
     }
 
-    strncpy((*table)->name, catalog_cell->keys[0]->value.char_val.string, 64); // Table name
+    // Reconstruct metadata stored in the catalog cell
+    strncpy((*table)->name, catalog_cell->keys[0]->value.char_val.string, 63);
     (*table)->name[63] = '\0';
-    (*table)->is_deleted = false; // Since we deserialize this from disk means it wasn't deleted
 
-    Page *metadata_page = pager_get_page(pager, catalog_cell->BTreePayload.catalog->metadata_page_num);
-    if (!metadata_page) {
-        table_free(*table);
-        *table = NULL;
-        return false;
-    }
-    uint8_t *read_offset = metadata_page->page_data + sizeof(uint32_t);
+    (*table)->is_deleted = false;
 
+    // Reconstruct metadata stored in the buffer
     uint8_t is_materialized;
-    is_materialized = load_u8_le(read_offset);
-    read_offset += sizeof(uint8_t);
+
+    if (!encoding_reader_read_u8(reader, &is_materialized)) {
+        goto cleanup;
+    }
 
     if (is_materialized > 1) {
-        table_free(*table);
-        *table = NULL;
-        return false;
+        goto cleanup;
     }
+
     (*table)->is_materialized = is_materialized;
 
-    // Should be increased when reconstructing indexes
+    // Indexes are attached during catalog reconstruction
     (*table)->total_secondary_indexes = 0;
-    
+
     (*table)->secondary_indexes = (Index **) calloc(MAX_INDEXES, sizeof(Index *));
+
     if (!(*table)->secondary_indexes) {
-        table_free(*table);
-        *table = NULL;
-        return false;
+        goto cleanup;
     }
 
-    (*table)->row_count = load_u32_le(read_offset);
-    read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &(*table)->row_count)) {
+        goto cleanup;
+    }
 
-    (*table)->table_schema = deserialize_schema_metadata(&read_offset);
+    (*table)->table_schema = deserialize_schema_metadata(reader);
+
     if (!(*table)->table_schema) {
-        table_free(*table);
-        *table = NULL;
-        return false;
+        goto cleanup;
+    }
+
+    for (uint32_t i = 0; i < (*table)->table_schema->num_columns; i++) {
+        Column *column = (*table)->table_schema->columns[i];
+
+        if (!column) {
+            goto cleanup;
+        }
+
+        uint64_t total_rows = (uint64_t) column->non_null_rows + column->null_rows;
+
+        if (total_rows != (*table)->row_count) {
+            goto cleanup;
+        }
     }
 
     return true;
+
+cleanup:
+    table_free(*table);
+    *table = NULL;
+    return false;
 }
 
-Schema *deserialize_schema_metadata(uint8_t **read_offset) {
-    if (!read_offset || !*read_offset) {
+Schema *deserialize_schema_metadata(EncodingByteReader *reader) {
+    if (!reader || !reader->src) {
         return NULL;
     }
 
     Schema *schema = (Schema *) calloc(1, sizeof(Schema));
+
     if (!schema) {
         return NULL;
     }
 
-    schema->num_columns = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &schema->num_columns)) {
+        goto cleanup;
+    }
+
+    if (reader->remaining < sizeof(uint32_t)) {
+        goto cleanup;
+    }
+
+    if (schema->num_columns > (reader->remaining - sizeof(uint32_t)) / SERIALIZED_COLUMN_METADATA_SIZE) {
+        goto cleanup;
+    }
 
     if (schema->num_columns > 0) {
         schema->columns = (Column **) calloc(schema->num_columns, sizeof(Column *));
         if (!schema->columns) {
-            schema_free(schema);
-            return NULL;
+            goto cleanup;
         }
 
         for (uint32_t i = 0; i < schema->num_columns; i++) {
-            schema->columns[i] = deserialize_column(read_offset);
+            schema->columns[i] = deserialize_column(reader);
             if (!schema->columns[i]) {
-                schema_free(schema);
-                return NULL;
+                goto cleanup;
             }
         }
     }
 
-    schema->num_constraints = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &schema->num_constraints)) {
+        goto cleanup;
+    }
+
+    if (!encoding_reader_can_read_array(
+            reader,
+            schema->num_constraints,
+            MIN_SERIALIZED_CONSTRAINT_SIZE)) {
+        goto cleanup;
+    }
 
     if (schema->num_constraints > 0) {
         schema->constraints = (Constraint **) calloc(schema->num_constraints, sizeof(Constraint *));
         if (!schema->constraints) {
-            schema_free(schema);
-            return NULL;
+            goto cleanup;
         }
 
         for (uint32_t i = 0; i < schema->num_constraints; i++) {
-            schema->constraints[i] = deserialize_constraint(read_offset);
+            schema->constraints[i] = deserialize_constraint(reader);
             if (!schema->constraints[i]) {
-                schema_free(schema);
-                return NULL;
+                goto cleanup;
             }
         }
     }
 
     return schema;
+
+cleanup:
+    schema_free(schema);
+    return NULL;
 }
 
-Column *deserialize_column(uint8_t **read_offset) {
-    if (!read_offset || !*read_offset) {
+Column *deserialize_column(EncodingByteReader *reader) {
+    if (!reader || !reader->src) {
         return NULL;
     }
 
     char column_name[64];
-    memcpy(column_name, *read_offset, 64*sizeof(uint8_t));
-    *read_offset += 64*sizeof(uint8_t);
-    column_name[63] = '\0';
+
+    if (!encoding_reader_read_fixed_string(reader, column_name, sizeof(column_name))) {
+        return NULL;
+    }
 
     uint8_t data_type;
-    data_type = load_u8_le(*read_offset);
-    *read_offset += sizeof(uint8_t);
 
+    if (!encoding_reader_read_u8(reader, &data_type)) {
+        return NULL;
+    }
+    
     if (data_type > JSONB) {
         return NULL;
     }
 
     DataTypeArgs type_args = {0};
 
-    type_args.length = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &type_args.length)) {
+        return NULL;
+    }
 
-    type_args.precision = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &type_args.precision)) {
+        return NULL;
+    }
 
-    type_args.scale = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
+    if (!encoding_reader_read_u32(reader, &type_args.scale)) {
+        return NULL;
+    }
 
     // Reconstructed during Column allocation
-
     uint32_t non_null_rows;
-    non_null_rows = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
-
     uint32_t null_rows;
-    null_rows = load_u32_le(*read_offset);
-    *read_offset += sizeof(uint32_t);
 
-    Column *column = column_alloc(column_name, (DataType) data_type, type_args,
-        non_null_rows, null_rows);
+    if (!encoding_reader_read_u32(reader, &non_null_rows)) {
+        return NULL;
+    }
+
+    if (!encoding_reader_read_u32(reader, &null_rows)) {
+        return NULL;
+    }
+
+    Column *column = 
+        column_alloc(column_name, (DataType) data_type, type_args, non_null_rows, null_rows);
 
     if (!column) {
         return NULL;
@@ -1390,28 +1439,29 @@ Column *deserialize_column(uint8_t **read_offset) {
     return column;
 }
 
-Constraint *deserialize_constraint(uint8_t **read_offset) {
-    if (!read_offset || !*read_offset) {
+Constraint *deserialize_constraint(EncodingByteReader *reader) {
+    if (!reader || !reader->src) {
         return NULL;
     }
 
     char constraint_name[64];
-    memcpy(constraint_name, *read_offset, 64*sizeof(uint8_t));
-    *read_offset += 64*sizeof(uint8_t);
-    constraint_name[63] = '\0';
 
+    if (!encoding_reader_read_fixed_string(reader, constraint_name, sizeof(constraint_name))) {
+        return NULL;
+    }
+    
     uint8_t constraint_type;
-    constraint_type = load_u8_le(*read_offset);
-    *read_offset += sizeof(uint8_t);
+
+    if (!encoding_reader_read_u8(reader, &constraint_type)) {
+        return NULL;
+    }
 
     if (constraint_type > DEFAULT) {
         return NULL;
     }
 
-    Constraint *constraint = constraint_alloc(
-        constraint_name,
-        (ConstraintType) constraint_type
-    );
+    Constraint *constraint = constraint_alloc(constraint_name, (ConstraintType) constraint_type);
+
     if (!constraint) {
         return NULL;
     }
@@ -1419,182 +1469,234 @@ Constraint *deserialize_constraint(uint8_t **read_offset) {
     switch(constraint->type) {
         case PRIMARY_KEY: {
             uint32_t amount_columns;
-            amount_columns = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
+
+            if (!encoding_reader_read_u32(reader, &amount_columns)) {
+                goto cleanup;
+            }
+
+            if (!encoding_reader_can_read_array(reader, amount_columns, sizeof(uint32_t))) {
+                goto cleanup;
+            }
 
             constraint->constraint_data.primary_key.amount_columns = amount_columns;
 
             if (amount_columns > 0) {
                 constraint->constraint_data.primary_key.primary_key_columns = (uint32_t *) calloc(amount_columns, sizeof(uint32_t));
                 if (!constraint->constraint_data.primary_key.primary_key_columns) {
-                    constraint_free(constraint);
-                    return NULL;
+                    goto cleanup;
                 }
 
                 for (uint32_t j = 0; j < amount_columns; j++) {
-                    constraint->constraint_data.primary_key.primary_key_columns[j] = load_u32_le(*read_offset);
-                    *read_offset += sizeof(uint32_t);
+                    if (!encoding_reader_read_u32(
+                            reader, 
+                            &constraint->constraint_data.primary_key.primary_key_columns[j])) {
+                        goto cleanup;
+                    }
                 }
             }
 
             break;
         }
         case FOREIGN_KEY:
-            constraint->constraint_data.foreign_key.amount_columns = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
+            if (!encoding_reader_read_u32(
+                    reader, 
+                    &constraint->constraint_data.foreign_key.amount_columns)) {
+                goto cleanup;
+            }
+
+            if (!encoding_reader_can_read_array(
+                    reader,
+                    constraint->constraint_data.foreign_key.amount_columns,
+                    sizeof(uint32_t))) {
+                goto cleanup;
+            }
 
             if (constraint->constraint_data.foreign_key.amount_columns > 0) {
-                constraint->constraint_data.foreign_key.foreign_key_columns = (uint32_t *) calloc(
-                                                                    constraint->constraint_data.foreign_key.amount_columns,
-                                                                    sizeof(uint32_t)
-                                                                );
+                constraint->constraint_data.foreign_key.foreign_key_columns = 
+                    (uint32_t *) calloc(constraint->constraint_data.foreign_key.amount_columns, sizeof(uint32_t));
+                
                 if (!constraint->constraint_data.foreign_key.foreign_key_columns) {
-                    constraint_free(constraint);
-                    return NULL;
+                    goto cleanup;
                 }
 
-                for (uint32_t j = 0;
-                    j < constraint->constraint_data.foreign_key.amount_columns;
-                    j++) {
-
-                    constraint->constraint_data.foreign_key.foreign_key_columns[j] = load_u32_le(*read_offset);
-                    *read_offset += sizeof(uint32_t);
+                for (uint32_t j = 0; j < constraint->constraint_data.foreign_key.amount_columns; j++) {
+                    if (!encoding_reader_read_u32(
+                            reader, 
+                            &constraint->constraint_data.foreign_key.foreign_key_columns[j])) {
+                        goto cleanup;
+                    }
                 }
             }
 
-            memcpy(
-                constraint->constraint_data.foreign_key.referenced_table_name,
-                *read_offset,
-                64*sizeof(uint8_t)
-            );
-            *read_offset += 64*sizeof(uint8_t);
-            constraint->constraint_data.foreign_key.referenced_table_name[63] = '\0';
+            if (!encoding_reader_read_fixed_string(
+                    reader,
+                    constraint->constraint_data.foreign_key.referenced_table_name,
+                    sizeof(constraint->constraint_data.foreign_key.referenced_table_name))) {
+                goto cleanup;
+            }
+            
+            if (!encoding_reader_read_u32(
+                    reader, 
+                    &constraint->constraint_data.foreign_key.amount_referenced_columns)) {
+                goto cleanup;
+            }
 
-            constraint->constraint_data.foreign_key.amount_referenced_columns = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
+            if (!encoding_reader_can_read_array(
+                    reader,
+                    constraint->constraint_data.foreign_key.amount_referenced_columns,
+                    sizeof(uint32_t))) {
+                goto cleanup;
+            }
 
             if (constraint->constraint_data.foreign_key.amount_referenced_columns > 0) {
-                constraint->constraint_data.foreign_key.referenced_columns = (uint32_t *) malloc(
-                    constraint->constraint_data.foreign_key.amount_referenced_columns*sizeof(uint32_t)
-                );
+                constraint->constraint_data.foreign_key.referenced_columns = 
+                    (uint32_t *) malloc(constraint->constraint_data.foreign_key.amount_referenced_columns*sizeof(uint32_t));
+
                 if (!constraint->constraint_data.foreign_key.referenced_columns) {
-                    constraint_free(constraint);
-                    return NULL;
+                    goto cleanup;
                 }
 
-                for (uint32_t j = 0;
-                    j < constraint->constraint_data.foreign_key.amount_referenced_columns;
-                    j++) {
-
-                    constraint->constraint_data.foreign_key.referenced_columns[j] = load_u32_le(*read_offset);
-                    *read_offset += sizeof(uint32_t);
+                for (uint32_t j = 0; j < constraint->constraint_data.foreign_key.amount_referenced_columns; j++) {
+                    if (!encoding_reader_read_u32(
+                            reader, 
+                            &constraint->constraint_data.foreign_key.referenced_columns[j])) {
+                        goto cleanup;
+                    }
                 }
             }
 
             break;
         case UNIQUE:
-            constraint->constraint_data.unique_cols.amount_columns = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
+            if (!encoding_reader_read_u32(
+                    reader, 
+                    &constraint->constraint_data.unique_cols.amount_columns)) {
+                goto cleanup;
+            }
+
+            if (!encoding_reader_can_read_array(
+                    reader,
+                    constraint->constraint_data.unique_cols.amount_columns,
+                    sizeof(uint32_t))) {
+                goto cleanup;
+            }
 
             if (constraint->constraint_data.unique_cols.amount_columns > 0) {
-                constraint->constraint_data.unique_cols.column_refs = (uint32_t *) malloc(
-                    constraint->constraint_data.unique_cols.amount_columns*sizeof(uint32_t)
-                );
+                constraint->constraint_data.unique_cols.column_refs = 
+                    (uint32_t *) malloc(constraint->constraint_data.unique_cols.amount_columns*sizeof(uint32_t));
+
                 if (!constraint->constraint_data.unique_cols.column_refs) {
-                    constraint_free(constraint);
-                    return NULL;
+                    goto cleanup;
                 }
 
-                for (uint32_t j = 0;
-                    j < constraint->constraint_data.unique_cols.amount_columns;
-                    j++) {
-
-                    constraint->constraint_data.unique_cols.column_refs[j] = load_u32_le(*read_offset);
-                    *read_offset += sizeof(uint32_t);
+                for (uint32_t j = 0; j < constraint->constraint_data.unique_cols.amount_columns; j++) {
+                    if (!encoding_reader_read_u32(
+                            reader, 
+                            &constraint->constraint_data.unique_cols.column_refs[j])) {
+                        goto cleanup;
+                    }
                 }
             }
 
             break;
         case CHECK:
-            constraint->constraint_data.check.amount_columns = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
+            if (!encoding_reader_read_u32(
+                    reader, 
+                    &constraint->constraint_data.check.amount_columns)) {
+                goto cleanup;
+            }
+
+            if (!encoding_reader_can_read_array(
+                    reader,
+                    constraint->constraint_data.check.amount_columns,
+                    sizeof(uint32_t))) {
+                goto cleanup;
+            }
 
             if (constraint->constraint_data.check.amount_columns > 0) {
-                constraint->constraint_data.check.column_refs = (uint32_t *) malloc(
-                    constraint->constraint_data.check.amount_columns*sizeof(uint32_t)
-                );
+                constraint->constraint_data.check.column_refs = 
+                    (uint32_t *) malloc(constraint->constraint_data.check.amount_columns*sizeof(uint32_t));
+
                 if (!constraint->constraint_data.check.column_refs) {
-                    constraint_free(constraint);
-                    return NULL;
+                    goto cleanup;
                 }
 
-                for (uint32_t j = 0;
-                    j < constraint->constraint_data.check.amount_columns;
-                    j++) {
-
-                    constraint->constraint_data.check.column_refs[j] = load_u32_le(*read_offset);
-                    *read_offset += sizeof(uint32_t);
+                for (uint32_t j = 0; j < constraint->constraint_data.check.amount_columns; j++) {
+                    if (!encoding_reader_read_u32(
+                            reader, 
+                            &constraint->constraint_data.check.column_refs[j])) {
+                        goto cleanup;
+                    }
                 }
             }
 
-            constraint->constraint_data.check.constraint_expr =
-                deserialize_expression_node(read_offset);
+            constraint->constraint_data.check.constraint_expr = deserialize_expression_node(reader);
 
             if (!constraint->constraint_data.check.constraint_expr) {
-                constraint_free(constraint);
-                return NULL;
+                goto cleanup;
             }
 
             break;
         case NOT_NULL:
-            constraint->constraint_data.not_null.column_ref = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
-
+            if (!encoding_reader_read_u32(
+                    reader, 
+                    &constraint->constraint_data.not_null.column_ref)) {
+                goto cleanup;
+            }
             break;
-        case DEFAULT:
-            constraint->constraint_data.default_value.column_ref = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
 
-            constraint->constraint_data.default_value.default_expr =
-                deserialize_expression_node(read_offset);
+        case DEFAULT:
+            if (!encoding_reader_read_u32(
+                    reader, 
+                    &constraint->constraint_data.default_value.column_ref)) {
+                goto cleanup;
+            }
+
+            constraint->constraint_data.default_value.default_expr = deserialize_expression_node(reader);
 
             if (!constraint->constraint_data.default_value.default_expr) {
-                constraint_free(constraint);
-                return NULL;
+                goto cleanup;
             }
 
             break;
         default:
             fprintf(stderr, "deserialize_constraint: Constraint type does not match.\n");
-            constraint_free(constraint);
-            return NULL;
+            goto cleanup;
     }
 
     return constraint;
+
+cleanup:
+    constraint_free(constraint);
+    return NULL;
 }
 
-Value *deserialize_literal_value(uint8_t **read_offset) {
-    if (!read_offset || !*read_offset) {
+Value *deserialize_literal_value(EncodingByteReader *reader) {
+    if (!reader || !reader->src) {
         return NULL;
     }
 
     uint8_t literal_type;
-    literal_type = load_u8_le(*read_offset);
-    *read_offset += sizeof(uint8_t);
+
+    if (!encoding_reader_read_u8(reader, &literal_type)) {
+        return NULL;
+    }
 
     if (literal_type > JSONB) {
         return NULL;
     }
 
     uint8_t null_val;
-    null_val = load_u8_le(*read_offset);
-    *read_offset += sizeof(uint8_t);
 
+    if (!encoding_reader_read_u8(reader, &null_val)) {
+        return NULL;
+    }
+    
     if (null_val > 1) {
         return NULL;
     }
 
     Value *literal = (Value *) calloc(1, sizeof(Value));
+
     if (!literal) {
         return NULL;
     }
@@ -1608,60 +1710,69 @@ Value *deserialize_literal_value(uint8_t **read_offset) {
 
     switch (literal->type) {
         case INTEGER:
-            literal->value.int32_val = load_i32_le(*read_offset);
-            *read_offset += sizeof(int32_t);
-
+            if (!encoding_reader_read_i32(reader, &literal->value.int32_val)) {
+                goto cleanup;
+            }
             break;
         case NUMERIC:
-            literal->value.numeric_val.val = load_i64_le(*read_offset);
-            *read_offset += sizeof(int64_t);
-
-            literal->value.numeric_val.scale = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
-
-            break;
-        case CHAR:
-            literal->value.char_val.n = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
-
-            literal->value.char_val.string = (char *) calloc(
-                literal->value.char_val.n + 1,
-                sizeof(char)
-            );
-            if (!literal->value.char_val.string) {
-                value_free(literal);
-                return NULL;
+            if (!encoding_reader_read_i64(reader, &literal->value.numeric_val.val)) {
+                goto cleanup;
             }
 
-            memcpy(
-                literal->value.char_val.string,
-                *read_offset,
-                literal->value.char_val.n*sizeof(uint8_t)
-            );
-            *read_offset += literal->value.char_val.n*sizeof(uint8_t);
-
-            literal->value.char_val.string[literal->value.char_val.n] = '\0';
-
+            if (!encoding_reader_read_u32(reader, &literal->value.numeric_val.scale)) {
+                goto cleanup;
+            }
             break;
-        case DATE:
-            literal->value.date_val = load_u64_le(*read_offset);
-            *read_offset += sizeof(uint64_t);
+        case CHAR: {
+            if (!encoding_reader_read_u32(reader, &literal->value.char_val.n)) {
+                goto cleanup;
+            }
 
+            size_t length = literal->value.char_val.n;
+
+            // Validate available bytes before allocating.
+            if (!encoding_reader_can_read(reader, length)) {
+                goto cleanup;
+            }
+
+            // Prevent overflow when allocating the null terminator.
+            if (length == SIZE_MAX) {
+                goto cleanup;
+            }
+
+            literal->value.char_val.string = (char *) calloc(length + 1, sizeof(char));
+
+            if (!literal->value.char_val.string) {
+                goto cleanup;
+            }
+
+            if (!encoding_reader_read_bytes(reader, literal->value.char_val.string, length)) {
+                goto cleanup;
+            }
+
+            literal->value.char_val.string[length] = '\0';
+            break;
+        }
+        case DATE:
+            if (!encoding_reader_read_u64(reader, &literal->value.date_val)) {
+                goto cleanup;
+            }
             break;
         case TIMESTAMP:
-            literal->value.timestamp_val = load_u64_le(*read_offset);
-            *read_offset += sizeof(uint64_t);
-
+            if (!encoding_reader_read_u64(reader, &literal->value.timestamp_val)) {
+                goto cleanup;
+            }
             break;
         // case BLOB:
         case BOOL: {
             uint8_t bool_val;
-            bool_val = load_u8_le(*read_offset);
-            *read_offset += sizeof(uint8_t);
+
+            if (!encoding_reader_read_u8(reader, &bool_val)) {
+                goto cleanup;
+            }
 
             if (bool_val > 1) {
-                value_free(literal);
-                return NULL;
+                goto cleanup;
             }
 
             literal->value.bool_val = bool_val;
@@ -1670,27 +1781,46 @@ Value *deserialize_literal_value(uint8_t **read_offset) {
         // case JSONB:
         default:
             fprintf(stderr, "deserialize_literal_value: Unsupported data type.\n");
-            value_free(literal);
-            return NULL;
+            goto cleanup;
     }
 
     return literal;
+
+cleanup:
+    value_free(literal);
+    return NULL;
 }
 
-ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
-    if (!read_offset || !*read_offset) {
+// Forward declaration
+static ExpressionNode *deserialize_expression_node_internal(EncodingByteReader *reader, uint32_t depth);
+
+// Expression deserialization helper
+ExpressionNode *deserialize_expression_node(EncodingByteReader *reader) {
+    return deserialize_expression_node_internal(reader, 0);
+}
+
+// Recursive helper that takes into account the deserialization expression depth
+static ExpressionNode *deserialize_expression_node_internal(EncodingByteReader *reader, uint32_t depth) {
+    if (!reader || !reader->src) {
+        return NULL;
+    }
+
+    if (depth >= MAX_DESERIALIZATION_EXPRESSION_DEPTH) {
         return NULL;
     }
 
     uint8_t expression_type;
-    expression_type = load_u8_le(*read_offset);
-    *read_offset += sizeof(uint8_t);
+
+    if (!encoding_reader_read_u8(reader, &expression_type)) {
+        return NULL;
+    }
 
     if (expression_type > EXPR_FUNCTIONS) {
         return NULL;
     }
 
     ExpressionNode *expr_node = (ExpressionNode *) calloc(1, sizeof(ExpressionNode));
+    
     if (!expr_node) {
         return NULL;
     }
@@ -1698,8 +1828,7 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
 
     switch (expr_node->type) {
         case EXPR_LITERAL:
-            expr_node->expression_data.literal_value.literal =
-                deserialize_literal_value(read_offset);
+            expr_node->expression_data.literal_value.literal = deserialize_literal_value(reader);
 
             if (!expr_node->expression_data.literal_value.literal) {
                 expression_node_free(expr_node);
@@ -1708,44 +1837,54 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
 
             break;
         case EXPR_COLUMN_REF:
-            memcpy(
-                &expr_node->expression_data.column_value.column_name,
-                *read_offset,
-                64*sizeof(uint8_t)
-            );
-            *read_offset += 64*sizeof(uint8_t);
-            expr_node->expression_data.column_value.column_name[63] = '\0';
+            if (!encoding_reader_read_fixed_string(
+                    reader,
+                    expr_node->expression_data.column_value.column_name,
+                    sizeof(expr_node->expression_data.column_value.column_name))) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
 
-            expr_node->expression_data.column_value.column_index = load_i32_le(*read_offset);
-            *read_offset += sizeof(int32_t);
+            if (!encoding_reader_read_i32(
+                    reader, 
+                    &expr_node->expression_data.column_value.column_index)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
 
-            expr_node->expression_data.column_value.relation_index = load_i32_le(*read_offset);
-            *read_offset += sizeof(int32_t);
+            if (!encoding_reader_read_i32(
+                    reader, 
+                    &expr_node->expression_data.column_value.relation_index)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
 
             break;
         case EXPR_TABLE_REF:
-            memcpy(
-                &expr_node->expression_data.table_value.table_name,
-                *read_offset,
-                64*sizeof(uint8_t)
-            );
-            *read_offset += 64*sizeof(uint8_t);
-            expr_node->expression_data.table_value.table_name[63] = '\0';
-
+            if (!encoding_reader_read_fixed_string(
+                    reader,
+                    expr_node->expression_data.table_value.table_name,
+                    sizeof(expr_node->expression_data.table_value.table_name))) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
             break;
         case EXPR_UNARY: {
             uint8_t operator_type;
-            operator_type = load_u8_le(*read_offset);
-            *read_offset += sizeof(uint8_t);
+
+            if (!encoding_reader_read_u8(reader, &operator_type)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
 
             if (operator_type >= OP_ERROR) {
                 expression_node_free(expr_node);
                 return NULL;
             }
+
             expr_node->expression_data.unary_expr.op = (OperatorType) operator_type;
 
-            expr_node->expression_data.unary_expr.operand =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.unary_expr.operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.unary_expr.operand) {
                 expression_node_free(expr_node);
@@ -1755,8 +1894,7 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
             break;
         }
         case EXPR_BINARY: {
-            expr_node->expression_data.binary_expr.left_operand =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.binary_expr.left_operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.binary_expr.left_operand) {
                 expression_node_free(expr_node);
@@ -1764,17 +1902,20 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
             }
 
             uint8_t operator_type;
-            operator_type = load_u8_le(*read_offset);
-            *read_offset += sizeof(uint8_t);
+
+            if (!encoding_reader_read_u8(reader, &operator_type)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
 
             if (operator_type >= OP_ERROR) {
                 expression_node_free(expr_node);
                 return NULL;
             }
+
             expr_node->expression_data.binary_expr.op = (OperatorType) operator_type;
 
-            expr_node->expression_data.binary_expr.right_operand =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.binary_expr.right_operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.binary_expr.right_operand) {
                 expression_node_free(expr_node);
@@ -1784,8 +1925,7 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
             break;
         }
         case EXPR_IS_NULL:
-            expr_node->expression_data.is_null_expr.operand =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.is_null_expr.operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.is_null_expr.operand) {
                 expression_node_free(expr_node);
@@ -1794,8 +1934,7 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
             
             break;
         case EXPR_IS_NOT_NULL:
-            expr_node->expression_data.is_not_null_expr.operand =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.is_not_null_expr.operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.is_not_null_expr.operand) {
                 expression_node_free(expr_node);
@@ -1803,34 +1942,41 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
             }
             
             break;
-        case EXPR_IN:
-            expr_node->expression_data.in_expr.operand =
-                deserialize_expression_node(read_offset);
+        case EXPR_IN: {
+            expr_node->expression_data.in_expr.operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.in_expr.operand) {
                 expression_node_free(expr_node);
                 return NULL;
             }
 
-            expr_node->expression_data.in_expr.option_count = load_u32_le(*read_offset);
-            *read_offset += sizeof(uint32_t);
+            uint32_t option_count;
 
-            if (expr_node->expression_data.in_expr.option_count > 0) {
-                expr_node->expression_data.in_expr.set_options = (ExpressionNode **) calloc(
-                    expr_node->expression_data.in_expr.option_count,
-                    sizeof(ExpressionNode *)
-                );
+            if (!encoding_reader_read_u32(reader, &option_count)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
+
+            if (!encoding_reader_can_read_array(
+                    reader,
+                    option_count,
+                    MIN_SERIALIZED_EXPRESSION_SIZE)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
+
+            if (option_count > 0) {
+                expr_node->expression_data.in_expr.set_options = calloc(option_count, sizeof(ExpressionNode *));
+
                 if (!expr_node->expression_data.in_expr.set_options) {
                     expression_node_free(expr_node);
                     return NULL;
                 }
 
-                for (uint32_t i = 0;
-                    i < expr_node->expression_data.in_expr.option_count;
-                    i++) {
+                expr_node->expression_data.in_expr.option_count = option_count;
 
-                    expr_node->expression_data.in_expr.set_options[i] =
-                        deserialize_expression_node(read_offset);
+                for (uint32_t i = 0; i < option_count; i++) {
+                    expr_node->expression_data.in_expr.set_options[i] = deserialize_expression_node_internal(reader, depth+1);
 
                     if (!expr_node->expression_data.in_expr.set_options[i]) {
                         expression_node_free(expr_node);
@@ -1838,27 +1984,25 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
                     }
                 }
             }
-            
+
             break;
+        }
         case EXPR_BETWEEN:
-            expr_node->expression_data.between_expr.operand =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.between_expr.operand = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.between_expr.operand) {
                 expression_node_free(expr_node);
                 return NULL;
             }
 
-            expr_node->expression_data.between_expr.lower =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.between_expr.lower = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.between_expr.lower) {
                 expression_node_free(expr_node);
                 return NULL;
             }
 
-            expr_node->expression_data.between_expr.upper =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.between_expr.upper = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.between_expr.upper) {
                 expression_node_free(expr_node);
@@ -1868,31 +2012,41 @@ ExpressionNode *deserialize_expression_node(uint8_t **read_offset) {
             break;
         case EXPR_FUNCTIONS: {
             uint8_t aggregate_function_type;
-            aggregate_function_type = load_u8_le(*read_offset);
-            *read_offset += sizeof(uint8_t);
+
+            if (!encoding_reader_read_u8(reader, &aggregate_function_type)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
 
             if (aggregate_function_type > EXPR_AGGREGATE_MAX) {
                 expression_node_free(expr_node);
                 return NULL;
             }
-            expr_node->expression_data.aggregate_func_expr.type =
-                (AggregateFunctionType) aggregate_function_type;
+            expr_node->expression_data.aggregate_func_expr.type = (AggregateFunctionType) aggregate_function_type;
 
-            expr_node->expression_data.aggregate_func_expr.expression =
-                deserialize_expression_node(read_offset);
+            expr_node->expression_data.aggregate_func_expr.expression = deserialize_expression_node_internal(reader, depth+1);
 
             if (!expr_node->expression_data.aggregate_func_expr.expression) {
                 expression_node_free(expr_node);
                 return NULL;
             }
 
-            expr_node->expression_data.aggregate_func_expr.wildcard = load_u8_le(*read_offset);
-            *read_offset += sizeof(uint8_t);
-            
+            uint8_t wildcard;
+
+            if (!encoding_reader_read_u8(reader, &wildcard)) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
+
+            if (wildcard > 1) {
+                expression_node_free(expr_node);
+                return NULL;
+            }
+
+            expr_node->expression_data.aggregate_func_expr.wildcard = (bool) wildcard;
             break;
         }
         default:
-            fprintf(stderr, "deserialize_expression_node: Expression type does not match.\n");
             expression_node_free(expr_node);
             return NULL;
     }
@@ -2013,10 +2167,11 @@ size_t serialized_column_size(Column *column) {
         return (size_t) 0;
     }
 
-    return  64 * sizeof(uint8_t) // name
-            + sizeof(uint8_t) // DataType
-            + 3 * sizeof(uint32_t) // DataTypeArgs (length, precision, scale)
-            + 2 * sizeof(uint32_t); // non NULL rows, NULL rows
+    // name (64 * sizeof(uint8_t))
+    // DataType (sizeof(uint8_t))
+    // DataTypeArgs (3 * sizeof(uint32_t))
+    // non NULL rows, NULL rows (2 * sizeof(uint32_t))
+    return SERIALIZED_COLUMN_METADATA_SIZE;
 }
 
 size_t serialized_constraint_size(Constraint *constraint) {
@@ -2034,12 +2189,15 @@ size_t serialized_constraint_size(Constraint *constraint) {
                 && !constraint->constraint_data.primary_key.primary_key_columns) {
                 return (size_t) 0;
             }
-for (uint32_t i = 0; i < constraint->constraint_data.primary_key.amount_columns; i++) {
-      size += sizeof(uint32_t);
-}
+            
+            for (uint32_t i = 0; i < constraint->constraint_data.primary_key.amount_columns; i++) {
+                size += sizeof(uint32_t);
+            }
+                        
             size += sizeof(uint32_t);
             break;
         }
+
         case FOREIGN_KEY:
             if (constraint->constraint_data.foreign_key.amount_columns > 0
                 && !constraint->constraint_data.foreign_key.foreign_key_columns) {
@@ -2059,9 +2217,7 @@ for (uint32_t i = 0; i < constraint->constraint_data.primary_key.amount_columns;
                 size += sizeof(uint32_t);
             }
 
-            size += sizeof(uint32_t)
-                    + sizeof(uint32_t)
-                    + 64 * sizeof(uint8_t);
+            size += sizeof(uint32_t) + sizeof(uint32_t) + 64 * sizeof(uint8_t);
      
                     
             break;
@@ -2238,4 +2394,65 @@ size_t serialized_expression_node_size(ExpressionNode *expr_node) {
     }
 
     return size;
+}
+
+/* Calculate a row's total serialized size based on its schema */
+bool serialized_row_size(const Schema *schema, uint64_t *size) {
+    if (!schema || !schema->columns || schema->num_columns == 0 || !size) {
+        return false;
+    }
+
+    // Serialized row header and NULL bitmap
+    uint64_t total_size = 
+        sizeof(uint8_t) + sizeof(uint32_t) + (((uint64_t) schema->num_columns + 7) / 8);
+
+    // Add each column's serialized size
+    for (uint32_t i = 0; i < schema->num_columns; i++) {
+        const Column *column = schema->columns[i];
+
+        if (!column || column->serialized_size == 0) {
+            return false;
+        }
+
+        total_size += column->serialized_size;
+    }
+
+    *size = total_size;
+
+    return true;
+}
+
+/* Calculate a index key's total serialized size based on the table schema */
+bool serialized_index_key_size(const Schema *schema, const Index *index, uint64_t *size) {
+    if (!schema || !schema->columns || schema->num_columns == 0 || !size) {
+        return false;
+    }
+
+    if (!index || !index->key || !index->key->column_index_array || index->key->num_columns == 0) {
+        return false;
+    }
+
+    // Serialized index key's NULL bitmap
+    uint64_t total_size = ((uint64_t) index->key->num_columns + 7) / 8;
+
+    // Add the serialized size of each indexed column
+    for (uint32_t i = 0; i < index->key->num_columns; i++) {
+        uint32_t column_index = index->key->column_index_array[i];
+
+        if (column_index >= schema->num_columns) {
+            return false;
+        }
+
+        const Column *column = schema->columns[column_index];
+
+        if (!column || column->serialized_size == 0) {
+            return false;
+        }
+
+        total_size += column->serialized_size;
+    }
+
+    *size = total_size;
+
+    return true;
 }

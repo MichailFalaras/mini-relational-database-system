@@ -44,6 +44,22 @@ typedef struct catalog {
     BTreeIndexSpec spec; // Catalog-Specific BTreeIndexSpec
 } Catalog;
 
+/*
+ * Canonical System Catalog key:
+ *
+ * Table records:
+ *   (table_name, CATALOG_TABLE, "")
+ *
+ * Index records:
+ *   (table_name, CATALOG_INDEX, index_name)
+ *
+ * Key invariants:
+ * - table_name must not be empty.
+ * - object_name must be empty for CATALOG_TABLE.
+ * - object_name must not be empty for CATALOG_INDEX.
+ * - All key components must be non-NULL.
+ * - The key's object_type must match the CatalogPayload type.
+ */
 typedef struct catalog_record_info {
     char table_name[64];
     CatalogEntryType type;
@@ -124,7 +140,14 @@ extern CatalogStatus catalog_delete_record(const Catalog *catalog, BTreeCellCont
 /* Lookup record in System Catalog BTree. */
 extern CatalogLookupStatus catalog_lookup_record(const Catalog *catalog, CatalogRecordInfo *record_info, CatalogLookupResult *lookup_result);
 
-/* Update record in System Catalog BTree. */
-extern CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *record_info, uint32_t new_root_page_num);
+/* Replace specific catalog cell/record with a new one. */
+extern CatalogStatus catalog_update_record(const Catalog *catalog, CatalogRecordInfo *record_info,
+    uint32_t new_root_page_num);
+
+/* Refresh persisted metadata, resizing its chain if necessary. */
+extern CatalogStatus catalog_refresh_record_metadata(const Catalog *catalog, CatalogRecordInfo *record_info);
+
+/* Free all memory owned by a catalog lookup result. Does not free the result structure itself. */
+extern void catalog_lookup_result_free(CatalogLookupResult *result, const BTreeIndexSpec *spec);
 
 #endif

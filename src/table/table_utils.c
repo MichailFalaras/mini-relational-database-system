@@ -176,9 +176,6 @@ TableMutationStatus table_sync_table_catalog_root(Table *table, Catalog *catalog
     strncpy(record_info.table_name, table->name, sizeof(record_info.table_name) - 1);
     record_info.table_name[sizeof(record_info.table_name) - 1] = '\0';
 
-    strncpy(record_info.object_name, table->name, sizeof(record_info.object_name) - 1);
-    record_info.object_name[sizeof(record_info.object_name) - 1] = '\0';
-
     record_info.type = CATALOG_TABLE;
     record_info.root_page_num = old_root_page_num;
     record_info.object.table = table;
