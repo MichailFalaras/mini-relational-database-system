@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <encoding.h>
 
 typedef struct pager Pager;
@@ -134,5 +135,11 @@ extern size_t serialized_constraint_size(Constraint *constraint);
 extern size_t serialized_literal_value_size(Value *literal);
 
 extern size_t serialized_expression_node_size(ExpressionNode *expr_node);
+
+/* Calculate a row's total serialized size based on its schema */
+extern bool serialized_row_size(const Schema *schema, uint64_t *size);
+
+/* Calculate a index key's total serialized size based on the table schema */
+extern bool serialized_index_key_size(const Schema *schema, const Index *index, uint64_t *size);
 
 #endif

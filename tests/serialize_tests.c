@@ -1419,6 +1419,261 @@ static int test_invalid_metadata_counts(void) {
     return 0;
 }
 
+/* ---------- Serialized row and index key sizes ---------- */
+
+static int test_serialized_row_size_single_column(void) {
+    Column id = {.type = INTEGER, .serialized_size = 4};
+    Column *columns[] = {&id};
+    Schema schema = {.num_columns = 1, .columns = columns};
+    uint64_t size = 999;
+    ASSERT(serialized_row_size(&schema, &size));
+    ASSERT(size == 10); /* Header 5 + bitmap 1 + INTEGER 4. */
+    return 0;
+}
+
+static int test_serialized_row_size_multiple_columns(void) {
+    const DataType types[] = {INTEGER, UNSIGNED_INTEGER, NUMERIC, FLOAT,
+        DOUBLE, CHAR, VARCHAR, TEXT, DATE, TIMESTAMP, BOOL};
+    const uint32_t widths[] = {4, 4, 12, 4, 8, 8, 64, 512, 8, 8, 1};
+    Column storage[11] = {0};
+    Column *columns[11];
+    for (uint32_t i = 0; i < 11; i++) {
+        storage[i].type = types[i];
+        if (types[i] == CHAR || types[i] == VARCHAR)
+            storage[i].type_args.length = widths[i];
+        if (types[i] == NUMERIC) {
+            storage[i].type_args.precision = 10;
+            storage[i].type_args.scale = 2;
+        }
+        storage[i].serialized_size = get_serialized_value_size(types[i], storage[i].type_args);
+        ASSERT(storage[i].serialized_size == widths[i]);
+        columns[i] = &storage[i];
+    }
+    Schema schema = {.num_columns = 11, .columns = columns};
+    uint64_t size = 0;
+    ASSERT(serialized_row_size(&schema, &size));
+    ASSERT(size == 640); /* 5 + 2 + 633. */
+    return 0;
+}
+
+static int test_serialized_row_size_multiple_bitmap_bytes(void) {
+    Column storage[17] = {0};
+    Column *columns[17];
+    for (uint32_t i = 0; i < 17; i++) {
+        storage[i] = (Column){.type = INTEGER, .serialized_size = 4};
+        columns[i] = &storage[i];
+    }
+    const uint32_t counts[] = {1, 7, 8, 9, 16, 17};
+    const uint64_t expected[] = {10, 34, 38, 43, 71, 76};
+    Schema schema = {.columns = columns};
+    for (uint32_t i = 0; i < 6; i++) {
+        schema.num_columns = counts[i];
+        uint64_t size = 999;
+        ASSERT(serialized_row_size(&schema, &size));
+        ASSERT(size == expected[i]);
+    }
+    return 0;
+}
+
+static int test_serialized_index_key_size_single_column(void) {
+    Column id = {.type = INTEGER, .serialized_size = 4};
+    Column name = {.type = VARCHAR, .type_args = {.length = 64}, .serialized_size = 64};
+    Column *columns[] = {&id, &name};
+    Schema schema = {.num_columns = 2, .columns = columns};
+    uint32_t refs[] = {0};
+    IndexKey key = {.num_columns = 1, .column_index_array = refs};
+    Index index = {.type = PRIMARY_INDEX, .key = &key, .is_unique = true,
+        .root_page_num = INVALID_ROOT_PAGE};
+    uint64_t size = 999;
+    ASSERT(serialized_index_key_size(&schema, &index, &size));
+    ASSERT(size == 5);
+    refs[0] = 1;
+    ASSERT(serialized_index_key_size(&schema, &index, &size));
+    ASSERT(size == 65);
+    return 0;
+}
+
+static int test_serialized_index_key_size_composite(void) {
+    Column id = {.type = INTEGER, .serialized_size = 4};
+    Column name = {.type = VARCHAR, .type_args = {.length = 64}, .serialized_size = 64};
+    Column salary = {.type = DOUBLE, .serialized_size = 8};
+    Column *columns[] = {&id, &name, &salary};
+    Schema schema = {.num_columns = 3, .columns = columns};
+    uint32_t refs[] = {2, 0};
+    IndexKey key = {.num_columns = 2, .column_index_array = refs};
+    Index index = {.type = SECONDARY_INDEX, .key = &key};
+    uint64_t size = 0;
+    ASSERT(serialized_index_key_size(&schema, &index, &size));
+    ASSERT(size == 13); /* Only selected columns, in key order. */
+    return 0;
+}
+
+static int test_serialized_index_key_size_multiple_bitmap_bytes(void) {
+    Column storage[17] = {0};
+    Column *columns[17];
+    uint32_t refs[17];
+    for (uint32_t i = 0; i < 17; i++) {
+        storage[i] = (Column){.type = INTEGER, .serialized_size = 4};
+        columns[i] = &storage[i];
+        refs[i] = 16 - i;
+    }
+    Schema schema = {.num_columns = 17, .columns = columns};
+    IndexKey key = {.column_index_array = refs};
+    Index index = {.key = &key};
+    const uint32_t counts[] = {1, 7, 8, 9, 16, 17};
+    const uint64_t expected[] = {5, 29, 33, 38, 66, 71};
+    for (uint32_t i = 0; i < 6; i++) {
+        key.num_columns = counts[i];
+        uint64_t size = 999;
+        ASSERT(serialized_index_key_size(&schema, &index, &size));
+        ASSERT(size == expected[i]);
+    }
+    return 0;
+}
+
+static int test_serialized_row_size_invalid_arguments(void) {
+    Column id = {.type = INTEGER, .serialized_size = 4};
+    Column zero = {.type = BLOB, .serialized_size = 0};
+    Column *columns[] = {&id, &zero};
+    Schema schema = {.num_columns = 1, .columns = columns};
+    Schema empty = {0};
+    Schema missing = {.num_columns = 1};
+    uint64_t size = 123;
+    ASSERT(!serialized_row_size(NULL, &size));
+    ASSERT(!serialized_row_size(&schema, NULL));
+    ASSERT(!serialized_row_size(&empty, &size));
+    ASSERT(!serialized_row_size(&missing, &size));
+    schema.num_columns = 2;
+    ASSERT(!serialized_row_size(&schema, &size));
+    columns[1] = NULL;
+    ASSERT(!serialized_row_size(&schema, &size));
+    ASSERT(size == 123); /* Failed calculation must not change output. */
+    return 0;
+}
+
+static int test_serialized_index_key_size_invalid_arguments(void) {
+    Column id = {.type = INTEGER, .serialized_size = 4};
+    Column zero = {.type = JSONB, .serialized_size = 0};
+    Column *columns[] = {&id, &zero};
+    Schema schema = {.num_columns = 2, .columns = columns};
+    Schema empty = {0};
+    Schema missing = {.num_columns = 2};
+    uint32_t refs[] = {0, 1};
+    IndexKey key = {.num_columns = 1, .column_index_array = refs};
+    Index index = {.key = &key};
+    Index no_key = {0};
+    uint64_t size = 123;
+    ASSERT(!serialized_index_key_size(NULL, &index, &size));
+    ASSERT(!serialized_index_key_size(&schema, NULL, &size));
+    ASSERT(!serialized_index_key_size(&schema, &index, NULL));
+    ASSERT(!serialized_index_key_size(&empty, &index, &size));
+    ASSERT(!serialized_index_key_size(&missing, &index, &size));
+    ASSERT(!serialized_index_key_size(&schema, &no_key, &size));
+    key.num_columns = 0;
+    ASSERT(!serialized_index_key_size(&schema, &index, &size));
+    key.num_columns = 1;
+    key.column_index_array = NULL;
+    ASSERT(!serialized_index_key_size(&schema, &index, &size));
+    key.column_index_array = refs;
+    refs[0] = 2;
+    ASSERT(!serialized_index_key_size(&schema, &index, &size));
+    refs[0] = UINT32_MAX;
+    ASSERT(!serialized_index_key_size(&schema, &index, &size));
+    refs[0] = 0;
+    key.num_columns = 2;
+    ASSERT(!serialized_index_key_size(&schema, &index, &size));
+    columns[1] = NULL;
+    ASSERT(!serialized_index_key_size(&schema, &index, &size));
+    ASSERT(size == 123);
+    return 0;
+}
+
+static int test_serialized_sizes_large_columns(void) {
+    /* Logical widths only: no giant buffer or physical page allocation. */
+    Column a = {.type = VARCHAR, .type_args = {.length = UINT32_MAX}, .serialized_size = UINT32_MAX};
+    Column b = {.type = CHAR, .type_args = {.length = 65536}, .serialized_size = 65536};
+    Column *columns[] = {&a, &b};
+    Schema schema = {.num_columns = 2, .columns = columns};
+    uint32_t refs[] = {0, 1};
+    IndexKey key = {.num_columns = 2, .column_index_array = refs};
+    Index index = {.key = &key};
+    uint64_t row_size = 0, key_size = 0;
+    ASSERT(serialized_row_size(&schema, &row_size));
+    ASSERT(serialized_index_key_size(&schema, &index, &key_size));
+    ASSERT(row_size == UINT64_C(4295032837));
+    ASSERT(key_size == UINT64_C(4295032832));
+    return 0;
+}
+
+/* Compare independently sized buffers against actual serializer advancement.
+ * Stack-backed metadata and values are borrowed, not freed by the serializer. */
+static int verify_serialized_size_roundtrip(bool null_values, bool check_row, bool check_key) {
+    Column id = {.type = INTEGER, .serialized_size = 4};
+    Column name = {.type = VARCHAR, .type_args = {.length = 64}, .serialized_size = 64};
+    Column salary = {.type = DOUBLE, .serialized_size = 8};
+    Column *columns[] = {&id, &name, &salary};
+    Schema schema = {.num_columns = 3, .columns = columns};
+    uint32_t refs[] = {2, 0};
+    IndexKey key = {.num_columns = 2, .column_index_array = refs};
+    Index index = {.type = SECONDARY_INDEX, .key = &key};
+    BTreeIndexSpec spec = {.index_key = &key, .schema = &schema,
+        .key_size = 13, .payload_type = BTREE_ROW_PAYLOAD};
+    Value id_value = {.type = INTEGER, .value.int32_val = 42};
+    Value name_value = {.type = VARCHAR, .value.varchar_val = {.max_n = 64, .string = "Alice"}};
+    Value salary_value = {.type = DOUBLE, .value.double_val = 12.5};
+    name_value.null_val = null_values;
+    salary_value.null_val = null_values;
+    Value *values[] = {&id_value, &name_value, &salary_value};
+    Value *keys[] = {&salary_value, &id_value};
+    Row row = {.n_columns = 3, .values = values};
+    BTreeCellContents cell = {.type = BTREE_LEAF_NODE, .num_keys = 2, .keys = keys};
+    uint8_t buffer[256];
+    uint64_t size = 0;
+    uint8_t *write_offset;
+    if (check_row) {
+        memset(buffer, 0xAB, sizeof(buffer));
+        ASSERT(serialized_row_size(&schema, &size));
+        ASSERT(size == 82);
+        write_offset = buffer;
+        ASSERT(serialize_row(&write_offset, &row, &spec));
+        ASSERT((uint64_t)(write_offset - buffer) == size);
+        ASSERT(buffer[0] == 0 && load_u32_le(buffer + 1) == 3);
+        ASSERT(buffer[5] == (null_values ? 6 : 0));
+        if (null_values) {
+            for (uint32_t i = 10; i < 82; i++) ASSERT(buffer[i] == 0);
+        }
+        ASSERT(buffer[82] == 0xAB);
+    }
+    if (check_key) {
+        memset(buffer, 0xAB, sizeof(buffer));
+        ASSERT(serialized_index_key_size(&schema, &index, &size));
+        ASSERT(size == 13);
+        write_offset = buffer;
+        ASSERT(serialize_keys(&write_offset, &cell, &spec));
+        ASSERT((uint64_t)(write_offset - buffer) == size);
+        ASSERT(buffer[0] == (null_values ? 1 : 0));
+        if (null_values) {
+            for (uint32_t i = 1; i < 9; i++) ASSERT(buffer[i] == 0);
+        }
+        ASSERT(load_i32_le(buffer + 9) == 42);
+        ASSERT(buffer[13] == 0xAB);
+    }
+    return 0;
+}
+
+static int test_serialized_row_size_matches_serialization(void) {
+    return verify_serialized_size_roundtrip(false, true, false);
+}
+
+static int test_serialized_index_key_size_matches_serialization(void) {
+    return verify_serialized_size_roundtrip(false, false, true);
+}
+
+static int test_serialized_size_with_null_values(void) {
+    return verify_serialized_size_roundtrip(true, true, true);
+}
+
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -1571,6 +1826,43 @@ int main(int argc, char *argv[]) {
     failed |= (result != 0);
     result = test_invalid_metadata_counts();
     generate_output(result, 42, "test_invalid_metadata_counts");
+    failed |= (result != 0);
+
+    result = test_serialized_row_size_single_column();
+    generate_output(result, 43, "test_serialized_row_size_single_column");
+    failed |= (result != 0);
+    result = test_serialized_row_size_multiple_columns();
+    generate_output(result, 44, "test_serialized_row_size_multiple_columns");
+    failed |= (result != 0);
+    result = test_serialized_row_size_multiple_bitmap_bytes();
+    generate_output(result, 45, "test_serialized_row_size_multiple_bitmap_bytes");
+    failed |= (result != 0);
+    result = test_serialized_index_key_size_single_column();
+    generate_output(result, 46, "test_serialized_index_key_size_single_column");
+    failed |= (result != 0);
+    result = test_serialized_index_key_size_composite();
+    generate_output(result, 47, "test_serialized_index_key_size_composite");
+    failed |= (result != 0);
+    result = test_serialized_index_key_size_multiple_bitmap_bytes();
+    generate_output(result, 48, "test_serialized_index_key_size_multiple_bitmap_bytes");
+    failed |= (result != 0);
+    result = test_serialized_row_size_invalid_arguments();
+    generate_output(result, 49, "test_serialized_row_size_invalid_arguments");
+    failed |= (result != 0);
+    result = test_serialized_index_key_size_invalid_arguments();
+    generate_output(result, 50, "test_serialized_index_key_size_invalid_arguments");
+    failed |= (result != 0);
+    result = test_serialized_sizes_large_columns();
+    generate_output(result, 51, "test_serialized_sizes_large_columns");
+    failed |= (result != 0);
+    result = test_serialized_row_size_matches_serialization();
+    generate_output(result, 52, "test_serialized_row_size_matches_serialization");
+    failed |= (result != 0);
+    result = test_serialized_index_key_size_matches_serialization();
+    generate_output(result, 53, "test_serialized_index_key_size_matches_serialization");
+    failed |= (result != 0);
+    result = test_serialized_size_with_null_values();
+    generate_output(result, 54, "test_serialized_size_with_null_values");
     failed |= (result != 0);
 
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;

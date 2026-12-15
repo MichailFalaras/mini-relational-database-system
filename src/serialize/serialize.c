@@ -2395,3 +2395,64 @@ size_t serialized_expression_node_size(ExpressionNode *expr_node) {
 
     return size;
 }
+
+/* Calculate a row's total serialized size based on its schema */
+bool serialized_row_size(const Schema *schema, uint64_t *size) {
+    if (!schema || !schema->columns || schema->num_columns == 0 || !size) {
+        return false;
+    }
+
+    // Serialized row header and NULL bitmap
+    uint64_t total_size = 
+        sizeof(uint8_t) + sizeof(uint32_t) + (((uint64_t) schema->num_columns + 7) / 8);
+
+    // Add each column's serialized size
+    for (uint32_t i = 0; i < schema->num_columns; i++) {
+        const Column *column = schema->columns[i];
+
+        if (!column || column->serialized_size == 0) {
+            return false;
+        }
+
+        total_size += column->serialized_size;
+    }
+
+    *size = total_size;
+
+    return true;
+}
+
+/* Calculate a index key's total serialized size based on the table schema */
+bool serialized_index_key_size(const Schema *schema, const Index *index, uint64_t *size) {
+    if (!schema || !schema->columns || schema->num_columns == 0 || !size) {
+        return false;
+    }
+
+    if (!index || !index->key || !index->key->column_index_array || index->key->num_columns == 0) {
+        return false;
+    }
+
+    // Serialized index key's NULL bitmap
+    uint64_t total_size = ((uint64_t) index->key->num_columns + 7) / 8;
+
+    // Add the serialized size of each indexed column
+    for (uint32_t i = 0; i < index->key->num_columns; i++) {
+        uint32_t column_index = index->key->column_index_array[i];
+
+        if (column_index >= schema->num_columns) {
+            return false;
+        }
+
+        const Column *column = schema->columns[column_index];
+
+        if (!column || column->serialized_size == 0) {
+            return false;
+        }
+
+        total_size += column->serialized_size;
+    }
+
+    *size = total_size;
+
+    return true;
+}

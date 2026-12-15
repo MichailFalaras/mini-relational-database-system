@@ -1697,62 +1697,55 @@ void btree_search_entries_free(BTreeSearchEntries *entries, const BTreeIndexSpec
 /* ---------- BTreeIndexSpec Helpers ---------- */
 
 // Initialize BTreeIndexSpec fields
-bool btree_index_spec_init(const Index *index, Schema *schema, BTreePayloadType payload_type, BTreeIndexSpec *spec) {
-    // Validate inputs
-    if (!index || !index->key ||
-        !index->key->column_index_array ||
-        index->key->num_columns == 0) {
-        return false;
-    }
-
-    if (!schema || !schema->columns || !spec) {
+bool btree_index_spec_init(const Index *index, Schema *schema, BTreePayloadType payload_type,
+    BTreeIndexSpec *spec) {
+    if (!spec) {
         return false;
     }
 
     memset(spec, 0, sizeof(BTreeIndexSpec));
 
+    // Calculate and validate the serialized key size
+    uint64_t key_size = 0;
+
+    if (!serialized_index_key_size(schema, index, &key_size)) {
+        return false;
+    }
+
+    // BTreeIndexSpec stores key_size as uint16_t
+    if (key_size > UINT16_MAX) {
+        return false;
+    }
+
+    // BTreeCellContents stores num_keys as uint16_t
+    if (index->key->num_columns > UINT16_MAX) {
+        return false;
+    }
+
+    // Validate the payload type
+    if (payload_type != BTREE_ROW_PAYLOAD && payload_type != BTREE_CATALOG_PAYLOAD) {
+        return false;
+    }
+
     spec->schema = schema;
     spec->index_key = index->key;
     spec->payload_type = payload_type;
-    
+    spec->is_unique = index->is_unique;
+    spec->key_size = (uint16_t) key_size;
+
     spec->column_types = calloc(index->key->num_columns, sizeof(DataType));
+
     if (!spec->column_types) {
+        memset(spec, 0, sizeof(BTreeIndexSpec));
         return false;
     }
 
-    uint32_t key_size = 0;
+    // Initialize indexed column data types
     for (uint32_t i = 0; i < index->key->num_columns; i++) {
         uint32_t column_index = index->key->column_index_array[i];
 
-        if (column_index >= schema->num_columns || !schema->columns[column_index]) {
-            free(spec->column_types);
-            spec->column_types = NULL;
-            return false;
-        }
-
-        DataType type = schema->columns[column_index]->type;
-        spec->column_types[i] = type;
-
-        key_size += get_serialized_key_size(spec, i);
-
-        if (key_size > UINT16_MAX) {
-            free(spec->column_types);
-            spec->column_types = NULL;
-            return false;
-        }
+        spec->column_types[i] = schema->columns[column_index]->type;
     }
-
-    // Needs bitmap and key size for correct cell operations despite
-    // bitmap existing only in disk. 
-    uint32_t bitmap_size = (index->key->num_columns + 7) / 8;
-    if (key_size > UINT16_MAX - bitmap_size) {
-        free(spec->column_types);
-        spec->column_types = NULL;
-        return false;
-    }
-
-    spec->key_size = bitmap_size + key_size; 
-    spec->is_unique = index->is_unique;
 
     return true;
 }
@@ -1786,7 +1779,8 @@ void index_btree_spec_free(BTreeIndexSpec *spec) {
 }
 
 /* Get cell contents from a Row */
-BTreeStatus get_cell_contents_from_row(BTreeCellContents *cell_contents, BTreeIndexSpec *spec, Row *row) {
+BTreeStatus get_cell_contents_from_row(BTreeCellContents *cell_contents, BTreeIndexSpec *spec,
+    Row *row) {
     if (!cell_contents) {
         return BTREE_INVALID_ARGUMENTS;
     }
@@ -1797,6 +1791,7 @@ BTreeStatus get_cell_contents_from_row(BTreeCellContents *cell_contents, BTreeIn
         !spec->index_key ||
         !spec->index_key->column_index_array ||
         spec->index_key->num_columns == 0 ||
+        spec->index_key->num_columns > UINT16_MAX ||
         spec->key_size == 0) {
         return BTREE_INVALID_ARGUMENTS;
     }
@@ -1808,11 +1803,40 @@ BTreeStatus get_cell_contents_from_row(BTreeCellContents *cell_contents, BTreeIn
         return BTREE_INVALID_ARGUMENTS;
     }
 
+    // Only ordinary row payloads are supported here
+    if (spec->payload_type != BTREE_ROW_PAYLOAD) {
+        return BTREE_INVALID_ARGUMENTS;
+    }
+
+    // Calculate the complete serialized row size
+    uint64_t row_size = 0;
+
+    if (!serialized_row_size(spec->schema, &row_size)) {
+        return BTREE_INVALID_ARGUMENTS;
+    }
+
+    // Leaf cell consists of a serialized index key and row
+    uint64_t cell_size = (uint64_t) spec->key_size + row_size;
+
+    if (cell_size > UINT16_MAX) {
+        return BTREE_ERROR;
+    }
+
+    // Validate every row value against its corresponding column
+    for (uint32_t i = 0; i < row->n_columns; i++) {
+        if (!row->values[i] ||
+            !spec->schema->columns[i] ||
+            row->values[i]->type != spec->schema->columns[i]->type) {
+            return BTREE_INVALID_ARGUMENTS;
+        }
+    }
+
+    // Initialize cell metadata
     cell_contents->type = BTREE_LEAF_NODE;
-    cell_contents->num_keys = spec->index_key->num_columns;
+    cell_contents->num_keys = (uint16_t) spec->index_key->num_columns;
     cell_contents->key_size = spec->key_size;
 
-    cell_contents->keys = (Value **) calloc(cell_contents->num_keys, sizeof(Value *));
+    cell_contents->keys = calloc(cell_contents->num_keys, sizeof(Value *));
 
     if (!cell_contents->keys) {
         return BTREE_ERROR;
@@ -1836,47 +1860,10 @@ BTreeStatus get_cell_contents_from_row(BTreeCellContents *cell_contents, BTreeIn
             return BTREE_ERROR;
         }
 
-        if (!spec->schema->columns[col_pos] ||
-            value->type != spec->schema->columns[col_pos]->type) {
-            free(cell_contents->keys);
-            cell_contents->keys = NULL;
-            return BTREE_INVALID_ARGUMENTS;
-        }
-
         cell_contents->keys[i] = value;
     }
 
-    // Serialized Row: [is_deleted] [n_columns] [NULL bitmap] [column 0] ...
-    
-    uint32_t row_size = sizeof(uint8_t) + sizeof(uint32_t) + ((row->n_columns + 7) / 8);
-
-    for (uint32_t i = 0; i < row->n_columns; i++) {
-        if (!row->values[i] ||
-            !spec->schema->columns[i] ||
-            row->values[i]->type != spec->schema->columns[i]->type) {
-            free(cell_contents->keys);
-            cell_contents->keys = NULL;
-            return BTREE_INVALID_ARGUMENTS;
-        }
-
-        uint32_t serialized_size = get_serialized_column_size(spec, i);
-
-        if (row_size > UINT16_MAX - serialized_size) {
-            free(cell_contents->keys);
-            cell_contents->keys = NULL;
-            return BTREE_ERROR;
-        }
-
-        row_size += serialized_size;
-    }
-
-    if (cell_contents->key_size > UINT16_MAX - row_size) {
-        free(cell_contents->keys);
-        cell_contents->keys = NULL;
-        return BTREE_ERROR;
-    }
-
-    cell_contents->cell_size = (uint16_t)(cell_contents->key_size + row_size);
+    cell_contents->cell_size = (uint16_t) cell_size;
 
     // Borrow the full Row as the leaf payload
     cell_contents->BTreePayload.row = row;
@@ -2073,54 +2060,43 @@ BTreeStatus btree_node_delete_at(Pager *pager, BTreePage *btree_page, uint16_t c
 
 // Check if an index definition can fit in the B+ Tree page format
 bool btree_index_definition_fits(const Index *index, Schema *schema) {
-    if (!index || !schema || !schema->columns || schema->num_columns == 0) {
+    uint64_t key_size = 0;
+    uint64_t row_size = 0;
+
+    // Calculate and validate the serialized index key
+    if (!serialized_index_key_size(schema, index, &key_size)) {
         return false;
     }
 
-    BTreeIndexSpec spec = {0};
-
-    // Validate index column references, calculate serialized composite key size
-    // and ensure the key size fits in a uint16_t 
-    if (!btree_index_spec_init(index, schema, BTREE_ROW_PAYLOAD, &spec)) {
+    // Calculate and validate the serialized row payload
+    if (!serialized_row_size(schema, &row_size)) {
         return false;
     }
 
-    uint64_t key_size = spec.key_size;
-
-    // Calculare the serialized row payload size
-    // size = is_deleted + n_columns + NULL bitmap + each serialized column size
-    uint64_t row_size = sizeof(uint8_t) + sizeof(uint32_t) + ((uint64_t)schema->num_columns + 7) / 8;
-
-    for (uint32_t i = 0; i < schema->num_columns; i++) {
-        Column *column = schema->columns[i];
-
-        if (!column || column->serialized_size == 0) {
-            index_btree_spec_free(&spec);
-            return false;
-        }
-
-        row_size += column->serialized_size;
+    // Validate individual sizes before combining them
+    if (key_size > UINT16_MAX || row_size > UINT16_MAX) {
+        return false;
     }
 
     uint64_t internal_cell_size = key_size + sizeof(uint32_t);
     uint64_t leaf_cell_size = key_size + row_size;
 
-    // Cell sizes are stored in uint16_t.
+    // Cell sizes are stored as uint16_t
     if (internal_cell_size > UINT16_MAX || leaf_cell_size > UINT16_MAX) {
-        index_btree_spec_free(&spec);
         return false;
     }
 
-    // Account for page headers and cell-pointer entries
-    uint64_t internal_required = BTREE_INTERNAL_HEADER_SIZE + sizeof(uint32_t) + internal_cell_size;
-    uint64_t leaf_required = BTREE_LEAF_HEADER_SIZE + sizeof(uint32_t) + leaf_cell_size;
+    // Account for page headers and cell pointers
+    uint64_t internal_required =
+        BTREE_INTERNAL_HEADER_SIZE + sizeof(uint32_t) + internal_cell_size;
 
-    // Both cell types must fit in an empty B+Tree page.
+    uint64_t leaf_required =
+        BTREE_LEAF_HEADER_SIZE + sizeof(uint32_t) + leaf_cell_size;
+
+    // Both cell types must fit inside an empty B+Tree page
     if (internal_required > PAGE_SIZE || leaf_required > PAGE_SIZE) {
-        index_btree_spec_free(&spec);
         return false;
     }
 
-    index_btree_spec_free(&spec);
     return true;
 }
