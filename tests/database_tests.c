@@ -9,6 +9,11 @@
 #include "../include/database.h"
 #include "../include/catalog.h"
 #include "../include/table.h"
+#include "../include/constraints.h"
+#include "../include/row.h"
+#include "../src/table/table_utils.h"
+#include "../include/index.h"
+#include "../src/index/index_utils.h"
 #include "../include/schema.h"
 #include "../include/data_types.h"
 #include "../include/pager.h"
@@ -1440,6 +1445,324 @@ static int test_database_close_invalid_state(void) {
 #undef ROOT_TEST_TABLES
 #undef CHECK_ROOT
 
+/* ---------- Physical statistics persistence integration tests ---------- */
+#define CHECK_STATS(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #condition); \
+        goto cleanup; \
+    } \
+} while (0)
+
+/* Independent expected contents, never populated from table statistics. */
+typedef struct statistics_test_row {
+    bool present;
+    int32_t id;
+    const char *email;
+    bool age_is_null;
+    int32_t age;
+} StatisticsTestRow;
+
+#define STATISTICS_TEST_ROWS 5u
+
+static Row *create_statistics_test_row(const StatisticsTestRow *expected) {
+    Row *row = calloc(1, sizeof(*row));
+    if (!row) return NULL;
+    row->n_columns = 3;
+    row->values = calloc(row->n_columns, sizeof(*row->values));
+    if (!row->values) { row_free(row); return NULL; }
+    row->values[0] = value_create(INTEGER, &expected->id);
+    row->values[1] = value_create(TEXT, expected->email);
+    row->values[2] = expected->age_is_null ? value_create_null(INTEGER) :
+        value_create(INTEGER, &expected->age);
+    if (!row->values[0] || !row->values[1] || !row->values[2]) {
+        row_free(row);
+        return NULL;
+    }
+    return row;
+}
+
+static bool statistics_insert_catalog_record(Catalog *catalog, CatalogRecordInfo *info) {
+    BTreeCellContents cell = {0};
+    CatalogStatus status = catalog_create_record(catalog, info, &cell);
+    if (status == CATALOG_SUCCESS) status = catalog_insert_record(catalog, &cell);
+    btree_cell_contents_free(&cell, &catalog->spec);
+    return status == CATALOG_SUCCESS;
+}
+
+/* Use the physical table fixture's schema, including the unique secondary index.
+ * database_open() owns the pager and catalog; do not create a second catalog. */
+static bool create_statistics_test_table(Database *db) {
+    Column id = {.name = "id", .type = INTEGER};
+    Column email = {.name = "email", .type = TEXT};
+    Column age = {.name = "age", .type = INTEGER};
+    Column *columns[] = {&id, &email, &age};
+    uint32_t primary_columns[] = {0}, unique_columns[] = {1};
+    Constraint *primary = constraint_create_primary_key("pk_users", primary_columns, 1);
+    Constraint *unique = constraint_create_unique("uq_users_email", unique_columns, 1);
+    Constraint *not_null = constraint_create_not_null("nn_users_email", 1);
+    Schema *schema = NULL;
+    Table *table = NULL;
+    bool registered = false, ok = false;
+    if (!primary || !unique || !not_null) goto cleanup;
+    Constraint *constraints[] = {primary, unique, not_null};
+    schema = schema_create(columns, constraints, 3, 3);
+    if (!schema) goto cleanup;
+    table = table_create("users", schema, db->pager);
+    if (!table || !table->primary_index || table->total_secondary_indexes != 1 ||
+        !table->secondary_indexes[0]) goto cleanup;
+    if (!database_add_table(db, table)) goto cleanup;
+    registered = true;
+
+    CatalogRecordInfo info = {0};
+    strcpy(info.table_name, table->name);
+    info.type = CATALOG_INDEX;
+    Index *indexes[] = {table->primary_index, table->secondary_indexes[0]};
+    for (uint32_t i = 0; i < 2; i++) {
+        strcpy(info.object_name, indexes[i]->name);
+        info.root_page_num = indexes[i]->root_page_num;
+        info.object.index = indexes[i];
+        if (!statistics_insert_catalog_record(db->catalog, &info)) goto cleanup;
+    }
+    memset(info.object_name, 0, sizeof(info.object_name));
+    info.type = CATALOG_TABLE;
+    info.root_page_num = table->primary_index->root_page_num;
+    info.object.table = table;
+    ok = statistics_insert_catalog_record(db->catalog, &info);
+cleanup:
+    if (table && !registered) table_free(table);
+    if (schema) schema_free(schema);
+    if (primary) constraint_free(primary);
+    if (unique) constraint_free(unique);
+    if (not_null) constraint_free(not_null);
+    /* On failure, the caller discards the temporary database. */
+    return ok;
+}
+
+static bool statistics_row_matches(const Row *row, const StatisticsTestRow *expected) {
+    if (!row || row->is_deleted || row->n_columns != 3 || !row->values ||
+        !row->values[0] || !row->values[1] || !row->values[2]) return false;
+    const Value *id = row->values[0], *email = row->values[1], *age = row->values[2];
+    return id->type == INTEGER && !id->null_val && id->value.int32_val == expected->id &&
+        email->type == TEXT && !email->null_val && email->value.text_val &&
+        strcmp(email->value.text_val, expected->email) == 0 &&
+        age->type == INTEGER && age->null_val == expected->age_is_null &&
+        (age->null_val || age->value.int32_val == expected->age);
+}
+
+/* Validate exact counters and independently scan physical primary and secondary
+ * index contents. The seen arrays detect duplicates and missing rows. */
+static bool verify_statistics_test_table(Database *db, const StatisticsTestRow *expected) {
+    TableRowResult scan = {0};
+    IndexRangeResult secondary = {0};
+    bool ok = false;
+    uint32_t rows = 0, nulls[3] = {0}, actual_nulls[3] = {0};
+    bool seen[STATISTICS_TEST_ROWS] = {0}, secondary_seen[STATISTICS_TEST_ROWS] = {0};
+    Table *table = database_find_table(db, "users");
+    CHECK_STATS(db->table_count == 1 && table && table->is_materialized && !table->is_deleted);
+    CHECK_STATS(table->table_schema && table->table_schema->num_columns == 3 &&
+        table->table_schema->columns && table->primary_index && table->secondary_indexes &&
+        table->total_secondary_indexes == 1 && table->secondary_indexes[0]);
+    CHECK_STATS(strcmp(table->primary_index->name, "pk_users") == 0);
+    CHECK_STATS(strcmp(table->secondary_indexes[0]->name, "uq_users_email") == 0);
+    for (uint32_t i = 0; i < STATISTICS_TEST_ROWS; i++) {
+        if (expected[i].present) { rows++; nulls[2] += expected[i].age_is_null; }
+    }
+    CHECK_STATS(table->row_count == rows);
+    const char *names[] = {"id", "email", "age"};
+    for (uint32_t i = 0; i < 3; i++) {
+        Column *column = table->table_schema->columns[i];
+        CHECK_STATS(column && strcmp(column->name, names[i]) == 0);
+        CHECK_STATS(column->null_rows == nulls[i]);
+        CHECK_STATS(column->non_null_rows == rows - nulls[i]);
+        CHECK_STATS((uint64_t)column->non_null_rows + column->null_rows == table->row_count);
+    }
+    CHECK_STATS(table_scan(table, db->pager, &scan) == TABLE_LOOKUP_SUCCESS);
+    CHECK_STATS(scan.count == rows);
+    for (uint32_t i = 0; i < scan.count; i++) {
+        Row *row = scan.rows[i];
+        uint32_t j = 0;
+        for (; j < STATISTICS_TEST_ROWS; j++) {
+            if (expected[j].present && statistics_row_matches(row, &expected[j])) break;
+        }
+        CHECK_STATS(j < STATISTICS_TEST_ROWS && !seen[j]);
+        seen[j] = true;
+        for (uint32_t c = 0; c < 3; c++) actual_nulls[c] += row->values[c]->null_val;
+    }
+    for (uint32_t c = 0; c < 3; c++) CHECK_STATS(actual_nulls[c] == nulls[c]);
+    IndexLookupStatus status = index_scan(table->secondary_indexes[0], db->pager,
+        table->table_schema, &secondary);
+    CHECK_STATS(status == INDEX_LOOKUP_SUCCESS || (rows == 0 && status == INDEX_LOOKUP_NOT_FOUND));
+    CHECK_STATS(secondary.count == rows);
+    for (uint32_t i = 0; i < secondary.count; i++) {
+        uint32_t j = 0;
+        for (; j < STATISTICS_TEST_ROWS; j++) {
+            if (expected[j].present && statistics_row_matches(secondary.entries[i].row, &expected[j])) break;
+        }
+        CHECK_STATS(j < STATISTICS_TEST_ROWS && !secondary_seen[j]);
+        secondary_seen[j] = true;
+    }
+    for (uint32_t i = 0; i < STATISTICS_TEST_ROWS; i++) {
+        CHECK_STATS(seen[i] == expected[i].present && secondary_seen[i] == expected[i].present);
+    }
+    ok = true;
+cleanup:
+    table_row_result_free(&scan);
+    index_range_result_free(&secondary);
+    return ok;
+}
+
+static bool statistics_insert_row(Database *db, StatisticsTestRow *expected) {
+    Table *table = database_find_table(db, "users");
+    Row *row = create_statistics_test_row(expected);
+    EvaluationContext context = {.db = db};
+    bool ok = table && row && table_insert_entry(table, db->pager, row, &context) == TABLE_MUTATION_SUCCESS;
+    if (row) row_free(row);
+    if (ok) expected->present = true;
+    return ok;
+}
+
+static bool statistics_delete_row(Database *db, StatisticsTestRow *expected) {
+    if (!expected->present) return false;
+    Table *table = database_find_table(db, "users");
+    Row *row = create_statistics_test_row(expected);
+    EvaluationContext context = {.db = db};
+    bool ok = table && row && table_delete_entry(table, db->pager, row, &context) == TABLE_MUTATION_SUCCESS;
+    if (row) row_free(row);
+    if (ok) expected->present = false;
+    return ok;
+}
+
+static bool statistics_update_row(Database *db, StatisticsTestRow *expected,
+    bool age_is_null, int32_t age, const char *email) {
+    if (!expected->present) return false;
+    StatisticsTestRow replacement = *expected;
+    replacement.age_is_null = age_is_null;
+    replacement.age = age;
+    replacement.email = email;
+    Row *old_row = create_statistics_test_row(expected);
+    Row *new_row = create_statistics_test_row(&replacement);
+    Table *table = database_find_table(db, "users");
+    EvaluationContext context = {.db = db};
+    bool ok = table && old_row && new_row &&
+        table_update_entry(table, db->pager, old_row, new_row, &context) == TABLE_MUTATION_SUCCESS;
+    if (old_row) row_free(old_row);
+    if (new_row) row_free(new_row);
+    if (ok) *expected = replacement;
+    return ok;
+}
+
+static bool statistics_truncate_table(Database *db, StatisticsTestRow *expected) {
+    Table *table = database_find_table(db, "users");
+    if (!table || !table_truncate(table, db->pager)) return false;
+    for (uint32_t i = 0; i < STATISTICS_TEST_ROWS; i++) expected[i].present = false;
+    return true;
+}
+
+/* Close consumes the Database even on failure. Never retain Table/Index pointers
+ * or EvaluationContext objects across this boundary. */
+static bool statistics_reopen(Database **db, const char *pathname, const StatisticsTestRow *expected) {
+    if (!verify_statistics_test_table(*db, expected)) return false;
+    bool closed = database_close(*db);
+    *db = NULL;
+    if (!closed) return false;
+    *db = database_open(pathname);
+    return *db && verify_statistics_test_table(*db, expected);
+}
+
+typedef enum statistics_test_kind {
+    STATISTICS_INSERT, STATISTICS_DELETE, STATISTICS_UPDATE,
+    STATISTICS_TRUNCATE, STATISTICS_MULTIPLE_REOPENS
+} StatisticsTestKind;
+
+static int run_statistics_persistence_test(const char *pathname, StatisticsTestKind kind) {
+    Database *db = NULL;
+    int result = 1;
+    StatisticsTestRow expected[STATISTICS_TEST_ROWS] = {
+        {false, 1, "alice@example.com", false, 25},
+        {false, 2, "bob@example.com", true, 0},
+        {false, 3, "charlie@example.com", false, 30},
+        {false, 4, "david@example.com", true, 0},
+        {false, 5, "eve@example.com", false, 35}
+    };
+    CHECK_STATS(unlink(pathname) == 0 || errno == ENOENT);
+    db = database_open(pathname);
+    CHECK_STATS(db != NULL);
+    CHECK_STATS(create_statistics_test_table(db));
+    CHECK_STATS(verify_statistics_test_table(db, expected));
+    for (uint32_t i = 0; i < STATISTICS_TEST_ROWS; i++) {
+        CHECK_STATS(statistics_insert_row(db, &expected[i]));
+        CHECK_STATS(verify_statistics_test_table(db, expected));
+    }
+    /* Seeded state: 5 rows, 3 non-NULL ages, 2 NULL ages. */
+    CHECK_STATS(statistics_reopen(&db, pathname, expected));
+    switch (kind) {
+        case STATISTICS_INSERT:
+            break;
+        case STATISTICS_DELETE:
+            /* Delete one NULL and one non-NULL age in separate sessions. */
+            CHECK_STATS(statistics_delete_row(db, &expected[1]));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            CHECK_STATS(statistics_delete_row(db, &expected[2]));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            break;
+        case STATISTICS_UPDATE:
+            /* Persist and independently verify every NULL transition. */
+            CHECK_STATS(statistics_update_row(db, &expected[1], false, 40, expected[1].email));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            CHECK_STATS(statistics_update_row(db, &expected[0], true, 0, expected[0].email));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            CHECK_STATS(statistics_update_row(db, &expected[2], false, 31, expected[2].email));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            /* Change email too, so NULL -> NULL is a real physical update. */
+            CHECK_STATS(statistics_update_row(db, &expected[3], true, 0, "david.new@example.com"));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            break;
+        case STATISTICS_TRUNCATE:
+            CHECK_STATS(statistics_truncate_table(db, expected));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            break;
+        case STATISTICS_MULTIPLE_REOPENS:
+            CHECK_STATS(statistics_delete_row(db, &expected[1]));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            CHECK_STATS(statistics_update_row(db, &expected[3], false, 40, expected[3].email));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            CHECK_STATS(statistics_truncate_table(db, expected));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            /* Reuse the truncated table to verify counters restart at zero. */
+            CHECK_STATS(statistics_insert_row(db, &expected[1]));
+            CHECK_STATS(statistics_reopen(&db, pathname, expected));
+            break;
+        default:
+            goto cleanup;
+    }
+    bool closed = database_close(db);
+    db = NULL;
+    CHECK_STATS(closed);
+    result = 0;
+cleanup:
+    if (db) database_free(db);
+    if (unlink(pathname) < 0 && errno != ENOENT) result = 1;
+    return result;
+}
+
+static int test_database_insert_statistics_persistence(void) {
+    return run_statistics_persistence_test("build/database_stats_insert.db", STATISTICS_INSERT);
+}
+static int test_database_delete_statistics_persistence(void) {
+    return run_statistics_persistence_test("build/database_stats_delete.db", STATISTICS_DELETE);
+}
+static int test_database_update_statistics_persistence(void) {
+    return run_statistics_persistence_test("build/database_stats_update.db", STATISTICS_UPDATE);
+}
+static int test_database_truncate_statistics_persistence(void) {
+    return run_statistics_persistence_test("build/database_stats_truncate.db", STATISTICS_TRUNCATE);
+}
+static int test_database_statistics_multiple_reopens(void) {
+    return run_statistics_persistence_test("build/database_stats_sessions.db", STATISTICS_MULTIPLE_REOPENS);
+}
+#undef STATISTICS_TEST_ROWS
+#undef CHECK_STATS
+
 /* ---------- Logging Helper ---------- */
 
 void generate_output(int result, int test_num, char *test_desc) {
@@ -1511,6 +1834,22 @@ int main(int argc, char *argv[]) {
     failed |= (result != 0);
     result = test_database_close_invalid_state();
     generate_output(result, 14, "test_database_close_invalid_state");
+    failed |= (result != 0);
+
+    result = test_database_insert_statistics_persistence();
+    generate_output(result, 15, "test_database_insert_statistics_persistence");
+    failed |= (result != 0);
+    result = test_database_delete_statistics_persistence();
+    generate_output(result, 16, "test_database_delete_statistics_persistence");
+    failed |= (result != 0);
+    result = test_database_update_statistics_persistence();
+    generate_output(result, 17, "test_database_update_statistics_persistence");
+    failed |= (result != 0);
+    result = test_database_truncate_statistics_persistence();
+    generate_output(result, 18, "test_database_truncate_statistics_persistence");
+    failed |= (result != 0);
+    result = test_database_statistics_multiple_reopens();
+    generate_output(result, 19, "test_database_statistics_multiple_reopens");
     failed |= (result != 0);
 
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
